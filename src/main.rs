@@ -49,6 +49,18 @@ fn ensure_display_env() {
     }
 }
 
+/// A socket file can exist after the compositor died; a real connect
+/// distinguishes live from stale (also catches root-vs-user perms).
+fn wayland_reachable(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })));
+    std::os::unix::net::UnixStream::connect(dir.join(name)).is_ok()
+}
+
 fn try_wayland() -> bool {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -57,7 +69,7 @@ fn try_wayland() -> bool {
     if let Ok(rd) = std::fs::read_dir(&runtime) {
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("wayland-") {
+            if name.starts_with("wayland-") && wayland_reachable(&name) {
                 if let Ok(m) = entry.metadata() {
                     if let Ok(t) = m.modified() {
                         if best.as_ref().map(|(bt, _)| t > *bt).unwrap_or(true) {
@@ -95,7 +107,7 @@ fn try_x11() -> bool {
 
 /// Environment forwarded to the elevated child so it keeps the display
 /// session and the bundled-library/plugin paths.
-const PASS_THROUGH: [&str; 14] = [
+const PASS_THROUGH: [&str; 15] = [
     "DISPLAY",
     "XAUTHORITY",
     "WAYLAND_DISPLAY",
@@ -104,6 +116,7 @@ const PASS_THROUGH: [&str; 14] = [
     "XDG_SESSION_TYPE",
     "STRIXFANS_SYSFS",
     "STRIXFANS_USER_HOME",
+    "STRIXFANS_RECOVERED",
     "QT_QPA_PLATFORM",
     "QT_QPA_PLATFORMTHEME",
     "LD_LIBRARY_PATH",
@@ -172,34 +185,29 @@ fn main() {
         std::process::exit(1);
     }
     relaunch_root();
-    let mut attempt = 0;
-    loop {
-        attempt += 1;
-        let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_inner_size([1160.0, 740.0])
-                .with_title("Strix Fans"),
-            ..Default::default()
-        };
-        match eframe::run_native(
-            "Strix Fans",
-            options,
-            Box::new(|_cc| Ok(Box::new(app::MyApp::new()))),
-        ) {
-            Ok(()) => break,
-            Err(e) => {
-                // a recovered wayland socket may be stale: drop it and retry
-                // once on X11 if possible
-                if attempt == 1 && std::env::var_os("STRIXFANS_RECOVERED").is_some() {
-                    std::env::remove_var("STRIXFANS_RECOVERED");
-                    std::env::remove_var("WAYLAND_DISPLAY");
-                    if try_x11() {
-                        continue;
-                    }
-                }
-                log_line(&format!("Strix Fans failed to start: {}", e));
-                std::process::exit(1);
-            }
-        }
+    // The elevated child may not be able to reach the user's wayland
+    // socket (permissions). winit allows only one EventLoop per process, so
+    // decide the backend here instead of retrying inside run_native.
+    if unsafe { libc::geteuid() } == 0
+        && std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && !wayland_reachable(&std::env::var("WAYLAND_DISPLAY").unwrap_or_default())
+    {
+        std::env::remove_var("STRIXFANS_RECOVERED");
+        std::env::remove_var("WAYLAND_DISPLAY");
+        try_x11();
+    }
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1160.0, 740.0])
+            .with_title("Strix Fans"),
+        ..Default::default()
+    };
+    if let Err(e) = eframe::run_native(
+        "Strix Fans",
+        options,
+        Box::new(|_cc| Ok(Box::new(app::MyApp::new()))),
+    ) {
+        log_line(&format!("Strix Fans failed to start: {}", e));
+        std::process::exit(1);
     }
 }
