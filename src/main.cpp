@@ -17,9 +17,10 @@
 namespace {
 
 constexpr const char *kPassThrough[] = {
-    "DISPLAY",     "XAUTHORITY",    "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR",
+    "DISPLAY",      "XAUTHORITY",    "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR",
     "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "STRIXFANS_SYSFS",
-    "QT_QPA_PLATFORM", "QT_QPA_PLATFORMTHEME", "LANG", "LC_ALL"};
+    "QT_QPA_PLATFORM", "QT_QPA_PLATFORMTHEME", "QT_PLUGIN_PATH",
+    "LD_LIBRARY_PATH", "LANG", "LC_ALL"};
 
 QString selfPath() {
     return QString::fromUtf8(
