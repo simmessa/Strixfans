@@ -49,6 +49,34 @@ fn ensure_display_env() {
     }
 }
 
+/// Last-resort X cookie: the running Xwayland process carries its -auth
+/// file on its cmdline; root can read that even when no .Xauthority exists.
+fn find_xwayland_auth() -> Option<PathBuf> {
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let s = String::from_utf8_lossy(&cmdline);
+        let args: Vec<&str> = s.split('\0').collect();
+        if !args
+            .first()
+            .map(|a| a.to_lowercase().contains("xwayland"))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Some(i) = args.iter().position(|a| *a == "-auth") {
+            if let Some(p) = args.get(i + 1) {
+                let p = PathBuf::from(p);
+                if p.exists() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The elevated child connects to X as root and needs the user's xauth
 /// cookie; sessions keep it in different places depending on X11/Wayland.
 fn ensure_xauth() {
@@ -240,7 +268,19 @@ fn main() {
         std::env::remove_var("STRIXFANS_RECOVERED");
         std::env::remove_var("WAYLAND_DISPLAY");
         try_x11();
+        if std::env::var_os("XAUTHORITY").is_none() {
+            if let Some(auth) = find_xwayland_auth() {
+                std::env::set_var("XAUTHORITY", auth);
+            }
+        }
     }
+    log_line(&format!(
+        "child backend: wayland={:?} display={:?} xauth={:?} euid={}",
+        std::env::var("WAYLAND_DISPLAY"),
+        std::env::var("DISPLAY"),
+        std::env::var("XAUTHORITY"),
+        unsafe { libc::geteuid() }
+    ));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1160.0, 740.0])
