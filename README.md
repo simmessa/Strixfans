@@ -19,8 +19,11 @@ draggable ramp-up/ramp-down curve editor, fixed/auto views).
   (`~/.config/strix-fans/<name>.json`)
 - **Launch at login** — toggle writes `~/.config/autostart/strix-fans.desktop`
 - **Themes** — light/dark, matching the mockup design tokens
-- **Root** — relaunches itself via `pkexec` on startup (falls back to
-  `sudo strix-fans`); curve writes are debounced ~0.4 s like the upstream GUI
+- **Root, minimally** — the GUI runs entirely in your user session; only
+  sysfs *writes* go through a whitelisted `pkexec` helper
+  (`strix-fans --elevated-write <file> <value>`), so polkit prompts once
+  (auth cached ~5 min) instead of relocating the whole window into a root
+  session. Curve writes are debounced ~0.4 s like the upstream GUI
 
 ## Build
 

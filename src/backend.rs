@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::curve::{constrain_curve, format_curve, parse_curve, SysfsError};
@@ -33,16 +34,25 @@ type Pending = HashMap<(usize, &'static str), (Vec<i32>, Instant)>;
 pub struct Backend {
     root: PathBuf,
     pending: Pending,
+    /// When Some, sysfs writes go through `pkexec <exe> --elevated-write`
+    /// so the GUI stays in the user session and only the write is root.
+    helper: Option<PathBuf>,
 }
 
 impl Backend {
     pub fn new() -> Self {
+        let fake = std::env::var_os("STRIXFANS_SYSFS").is_some();
         let root = std::env::var("STRIXFANS_SYSFS")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("/sys/class/ec_su_axb35"));
         Backend {
             root,
             pending: Pending::default(),
+            helper: if fake {
+                None
+            } else {
+                std::env::current_exe().ok()
+            },
         }
     }
 
@@ -50,6 +60,7 @@ impl Backend {
         Backend {
             root,
             pending: Pending::default(),
+            helper: None,
         }
     }
 
@@ -67,10 +78,33 @@ impl Backend {
         })
     }
 
-    fn write(&self, content: &str, parts: &[&str]) -> Result<(), SysfsError> {
-        let p = self.path(parts);
-        fs::write(&p, content)
-            .map_err(|e| SysfsError(format!("writing {}: {}", p.display(), e)))
+    /// Write one whitelisted sysfs file, directly or via the elevated
+    /// helper. `rel` is like "fan1/mode" or "apu/power_mode".
+    fn write_sys(&self, rel: &str, content: &str) -> Result<(), SysfsError> {
+        match &self.helper {
+            None => fs::write(self.root.join(rel), content)
+                .map_err(|e| SysfsError(format!("writing {}: {}", rel, e))),
+            Some(exe) => {
+                let out = Command::new("pkexec")
+                    .arg(exe)
+                    .arg("--elevated-write")
+                    .arg(rel)
+                    .arg(content)
+                    .output();
+                match out {
+                    Ok(o) if o.status.success() => Ok(()),
+                    Ok(o) => {
+                        let err = String::from_utf8_lossy(&o.stderr);
+                        Err(SysfsError(format!(
+                            "write {} failed: {}",
+                            rel,
+                            err.trim()
+                        )))
+                    }
+                    Err(e) => Err(SysfsError(format!("pkexec: {}", e))),
+                }
+            }
+        }
     }
 
     pub fn snapshot(&self) -> Result<Snapshot, SysfsError> {
@@ -103,23 +137,21 @@ impl Backend {
         if !MODES.contains(&mode) {
             return Err(SysfsError(format!("bad fan mode '{}'", mode)));
         }
-        let fan = format!("fan{}", fan + 1);
-        self.write(mode, &[&fan, "mode"])
+        self.write_sys(&format!("fan{}/mode", fan + 1), mode)
     }
 
     pub fn set_level(&self, fan: usize, level: i32) -> Result<(), SysfsError> {
         if !(0..=5).contains(&level) {
             return Err(SysfsError(format!("bad level {}", level)));
         }
-        let fan = format!("fan{}", fan + 1);
-        self.write(&level.to_string(), &[&fan, "level"])
+        self.write_sys(&format!("fan{}/level", fan + 1), &level.to_string())
     }
 
     pub fn set_power_mode(&self, mode: &str) -> Result<(), SysfsError> {
         if !POWER_MODES.contains(&mode) {
             return Err(SysfsError(format!("bad power mode '{}'", mode)));
         }
-        self.write(mode, &["apu", "power_mode"])
+        self.write_sys("apu/power_mode", mode)
     }
 
     /// Write a curve immediately (reset-to-defaults, profile load).
@@ -130,9 +162,8 @@ impl Backend {
         vals: &[i32],
         lo: i32,
     ) -> Result<(), SysfsError> {
-        let fan = format!("fan{}", fan + 1);
         let c = constrain_curve(vals, lo, 100);
-        self.write(&format_curve(&c), &[&fan, &format!("{}_curve", which)])
+        self.write_sys(&format!("fan{}/{}_curve", fan + 1, which), &format_curve(&c))
     }
 
     /// Queue a curve write; flushed after the debounce window unless
