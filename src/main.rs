@@ -156,11 +156,20 @@ fn relaunch_root() {
     if let Ok(h) = std::env::var("HOME") {
         cmd.env("STRIXFANS_USER_HOME", h);
     }
-    match cmd.status() {
-        Ok(st) => {
-            let code = st.code().unwrap_or(1);
+    log_line(&format!("relaunching via pkexec: {}", exe.display()));
+    // capture the child's stderr: desktop launchers swallow it, and early
+    // failures (e.g. ld.so missing-library, exit 127) only report there
+    match cmd.output() {
+        Ok(out) => {
+            let code = out.status.code().unwrap_or(1);
             if code != 0 {
-                log_line(&format!("elevated Strix Fans exited with code {}", code));
+                let err = String::from_utf8_lossy(&out.stderr);
+                let tail = err.trim();
+                log_line(&format!(
+                    "elevated Strix Fans exited with code {}{}",
+                    code,
+                    if tail.is_empty() { String::new() } else { format!(" stderr: {}", tail) }
+                ));
             }
             std::process::exit(code);
         }
