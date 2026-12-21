@@ -49,6 +49,30 @@ fn ensure_display_env() {
     }
 }
 
+/// The elevated child connects to X as root and needs the user's xauth
+/// cookie; sessions keep it in different places depending on X11/Wayland.
+fn ensure_xauth() {
+    if std::env::var_os("XAUTHORITY").is_some() {
+        return;
+    }
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Ok(h) = std::env::var("STRIXFANS_USER_HOME") {
+        cands.push(PathBuf::from(h).join(".Xauthority"));
+    }
+    if let Ok(r) = std::env::var("XDG_RUNTIME_DIR") {
+        cands.push(PathBuf::from(r).join(".Xauthority"));
+    }
+    if let Ok(h) = std::env::var("HOME") {
+        cands.push(PathBuf::from(h).join(".Xauthority"));
+    }
+    for c in cands {
+        if c.exists() {
+            std::env::set_var("XAUTHORITY", c);
+            return;
+        }
+    }
+}
+
 /// A socket file can exist after the compositor died; a real connect
 /// distinguishes live from stale (also catches root-vs-user perms).
 fn wayland_reachable(name: &str) -> bool {
@@ -182,6 +206,7 @@ fn relaunch_root() {
 
 fn main() {
     ensure_display_env();
+    ensure_xauth();
     if std::env::var_os("DISPLAY").is_none()
         && std::env::var_os("WAYLAND_DISPLAY").is_none()
         && std::env::var_os("WAYLAND_SOCKET").is_none()
