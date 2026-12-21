@@ -5,7 +5,93 @@ mod curve;
 mod profile;
 mod theme;
 
+use std::path::PathBuf;
 use std::process::Command;
+
+/// Append to a user-readable log; desktop launchers (transient systemd user
+/// units) swallow stderr, so failures must survive in a file.
+fn log_line(msg: &str) {
+    eprintln!("{}", msg);
+    let path = autostart::home().join(".cache/strix-fans.log");
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{}] {}", now, msg);
+    }
+}
+
+/// Desktop launchers sometimes start us without the session's display env.
+/// Recover it best-effort: newest wayland-* socket in XDG_RUNTIME_DIR, else
+/// the first live X socket with the user's Xauthority.
+fn ensure_display_env() {
+    if std::env::var_os("DISPLAY").is_some()
+        || std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var_os("WAYLAND_SOCKET").is_some()
+    {
+        return;
+    }
+    let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
+    let wayland_first = session != "x11";
+    if wayland_first && try_wayland() {
+        return;
+    }
+    if try_x11() {
+        return;
+    }
+    if !wayland_first && try_wayland() {
+        return;
+    }
+}
+
+fn try_wayland() -> bool {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })));
+    let mut best: Option<(std::time::SystemTime, String)> = None;
+    if let Ok(rd) = std::fs::read_dir(&runtime) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("wayland-") {
+                if let Ok(m) = entry.metadata() {
+                    if let Ok(t) = m.modified() {
+                        if best.as_ref().map(|(bt, _)| t > *bt).unwrap_or(true) {
+                            best = Some((t, name));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match best {
+        Some((_, name)) => {
+            std::env::set_var("WAYLAND_DISPLAY", name);
+            std::env::set_var("STRIXFANS_RECOVERED", "wayland");
+            true
+        }
+        None => false,
+    }
+}
+
+fn try_x11() -> bool {
+    for (d, n) in [(":0", 0u8), (":1", 1)] {
+        if std::path::Path::new(&format!("/tmp/.X11-unix/X{}", n)).exists() {
+            std::env::set_var("DISPLAY", d);
+            let xauth = autostart::home().join(".Xauthority");
+            if xauth.exists() {
+                std::env::set_var("XAUTHORITY", xauth);
+            }
+            std::env::set_var("STRIXFANS_RECOVERED", "x11");
+            return true;
+        }
+    }
+    false
+}
 
 /// Environment forwarded to the elevated child so it keeps the display
 /// session and the bundled-library/plugin paths.
@@ -36,13 +122,13 @@ fn relaunch_root() {
         return;
     }
     if std::env::var_os("STRIXFANS_NO_PKEXEC").is_some() {
-        eprintln!("Strix Fans needs root to write the EC sysfs; run: sudo strix-fans");
+        log_line("Strix Fans needs root to write the EC sysfs; run: sudo strix-fans");
         std::process::exit(1);
     }
     let exe = match std::fs::read_link("/proc/self/exe") {
         Ok(p) => p,
         Err(_) => {
-            eprintln!("cannot resolve own executable; run: sudo strix-fans");
+            log_line("cannot resolve own executable; run: sudo strix-fans");
             std::process::exit(1);
         }
     };
@@ -58,37 +144,62 @@ fn relaunch_root() {
         cmd.env("STRIXFANS_USER_HOME", h);
     }
     match cmd.status() {
-        Ok(st) => std::process::exit(st.code().unwrap_or(1)),
+        Ok(st) => {
+            let code = st.code().unwrap_or(1);
+            if code != 0 {
+                log_line(&format!("elevated Strix Fans exited with code {}", code));
+            }
+            std::process::exit(code);
+        }
         Err(_) => {
-            eprintln!("pkexec not found; run Strix Fans with: sudo strix-fans");
+            log_line("pkexec not found; run Strix Fans with: sudo strix-fans");
             std::process::exit(1);
         }
     }
 }
 
 fn main() {
+    ensure_display_env();
     if std::env::var_os("DISPLAY").is_none()
         && std::env::var_os("WAYLAND_DISPLAY").is_none()
         && std::env::var_os("WAYLAND_SOCKET").is_none()
     {
-        eprintln!("Strix Fans: no display environment (DISPLAY/WAYLAND_DISPLAY unset).");
-        eprintln!("Launch from your desktop session - no sudo needed, the app");
-        eprintln!("elevates itself via pkexec and forwards the session env.");
+        log_line(
+            "Strix Fans: no display environment (DISPLAY/WAYLAND_DISPLAY unset). \
+             Launch from your desktop session - no sudo needed, the app elevates \
+             itself via pkexec and forwards the session env.",
+        );
         std::process::exit(1);
     }
     relaunch_root();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1160.0, 740.0])
-            .with_title("Strix Fans"),
-        ..Default::default()
-    };
-    if let Err(e) = eframe::run_native(
-        "Strix Fans",
-        options,
-        Box::new(|_cc| Ok(Box::new(app::MyApp::new()))),
-    ) {
-        eprintln!("Strix Fans failed to start: {}", e);
-        std::process::exit(1);
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([1160.0, 740.0])
+                .with_title("Strix Fans"),
+            ..Default::default()
+        };
+        match eframe::run_native(
+            "Strix Fans",
+            options,
+            Box::new(|_cc| Ok(Box::new(app::MyApp::new()))),
+        ) {
+            Ok(()) => break,
+            Err(e) => {
+                // a recovered wayland socket may be stale: drop it and retry
+                // once on X11 if possible
+                if attempt == 1 && std::env::var_os("STRIXFANS_RECOVERED").is_some() {
+                    std::env::remove_var("STRIXFANS_RECOVERED");
+                    std::env::remove_var("WAYLAND_DISPLAY");
+                    if try_x11() {
+                        continue;
+                    }
+                }
+                log_line(&format!("Strix Fans failed to start: {}", e));
+                std::process::exit(1);
+            }
+        }
     }
 }
