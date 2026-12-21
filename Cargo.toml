@@ -1,0 +1,17 @@
+[package]
+name = "strix-fans"
+version = "0.2.0"
+edition = "2021"
+description = "Fan, curve and power-mode control for the ec_su_axb35 EC (Strix Halo)"
+license = "MIT"
+
+[dependencies]
+eframe = "0.32"
+egui = "0.32"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+
+[profile.release]
+strip = true
+lto = true

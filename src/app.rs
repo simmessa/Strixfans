@@ -1,0 +1,667 @@
+//! egui frontend mirroring the approved mockups: sidebar with temperature
+//! sparkline, power-mode control and fan list; main pane with the auto /
+//! fixed / curve views of the selected fan.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use egui::{Color32, Id, Rect, Sense, Stroke, Ui, Vec2};
+
+use crate::autostart;
+use crate::backend::{Backend, Snapshot, FAN_NAMES, LEVEL_PCT, MODES, POWER_MODES};
+use crate::profile::{self, FanProfile, Profile};
+use crate::theme::{self, Palette};
+
+const TEMP_LO: i32 = 20;
+const TEMP_HI: i32 = 100;
+const POLL: Duration = Duration::from_millis(1000);
+
+const POWER_DESC: [&str; 4] = [
+    "",
+    "Balances noise and thermals for everyday use",
+    "Higher sustained clocks, medium fan noise",
+    "Maximum cooling headroom, louder fans",
+];
+
+pub struct MyApp {
+    backend: Backend,
+    dark: bool,
+    sel: usize,
+    snap: Option<Snapshot>,
+    hist: VecDeque<i32>,
+    last_poll: Instant,
+    status: String,
+    status_err: bool,
+    profile_name: String,
+    autostart_on: bool,
+    /// locally edited curves for the selected fan, synced from sysfs when
+    /// no debounced write is pending
+    up: Vec<i32>,
+    down: Vec<i32>,
+    curves_for: Option<usize>,
+}
+
+fn mode_color(p: &Palette, mode: &str) -> (Color32, Color32) {
+    match mode {
+        "curve" => (p.accent, p.accent_soft),
+        "fixed" => (p.amber, p.amber.linear_multiply(0.18)),
+        _ => (p.green, p.green.linear_multiply(0.18)),
+    }
+}
+
+fn cap(s: &str) -> String {
+    let mut it = s.chars();
+    match it.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + it.as_str(),
+        None => String::new(),
+    }
+}
+
+impl MyApp {
+    pub fn new() -> Self {
+        let home = autostart::home();
+        let dark = std::env::var("STRIXFANS_DARK").is_ok();
+        MyApp {
+            backend: Backend::new(),
+            dark,
+            sel: 0,
+            snap: None,
+            hist: VecDeque::new(),
+            last_poll: Instant::now() - POLL,
+            status: String::new(),
+            status_err: false,
+            profile_name: "profile".into(),
+            autostart_on: autostart::is_installed(&home),
+            up: vec![60, 70, 83, 95, 97],
+            down: vec![40, 50, 80, 94, 96],
+            curves_for: None,
+        }
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>, err: bool) {
+        self.status = msg.into();
+        self.status_err = err;
+    }
+
+    fn poll(&mut self) {
+        match self.backend.snapshot() {
+            Ok(s) => {
+                self.hist.push_back(s.temp);
+                if self.hist.len() > 60 {
+                    self.hist.pop_front();
+                }
+                self.snap = Some(s);
+                self.set_status("", false);
+            }
+            Err(e) => {
+                self.snap = None;
+                self.set_status(format!("{}", e), true);
+            }
+        }
+        if self.curves_for != Some(self.sel) && !self.backend.has_pending(self.sel) {
+            self.load_curves();
+        }
+    }
+
+    fn load_curves(&mut self) {
+        let f = self.sel;
+        self.up = self
+            .backend
+            .read_curve(f, "rampup")
+            .unwrap_or(vec![60, 70, 83, 95, 97]);
+        self.down = self
+            .backend
+            .read_curve(f, "rampdown")
+            .unwrap_or(vec![40, 50, 80, 94, 96]);
+        self.curves_for = Some(f);
+    }
+
+    fn profile_path(&self) -> PathBuf {
+        autostart::home()
+            .join(".config/strix-fans")
+            .join(format!("{}.json", self.profile_name.trim()))
+    }
+
+    fn save_profile(&mut self) {
+        let mut fans = Vec::new();
+        for f in 0..3 {
+            let up = self
+                .backend
+                .read_curve(f, "rampup")
+                .unwrap_or_else(|_| self.up.clone());
+            let down = self
+                .backend
+                .read_curve(f, "rampdown")
+                .unwrap_or_else(|_| self.down.clone());
+            fans.push(FanProfile { rampup: up, rampdown: down });
+        }
+        let power = self.snap.as_ref().map(|s| s.power.clone()).unwrap_or_default();
+        let p = Profile { power, fans };
+        match profile::save(&self.profile_path(), &p) {
+            Ok(()) => self.set_status(format!("saved {}", self.profile_path().display()), false),
+            Err(e) => self.set_status(format!("{}", e), true),
+        }
+    }
+
+    fn load_profile(&mut self) {
+        let path = self.profile_path();
+        let p = match profile::load(&path) {
+            Ok(p) => p,
+            Err(e) => {
+                self.set_status(format!("{}", e), true);
+                return;
+            }
+        };
+        for (f, fp) in p.fans.iter().enumerate().take(3) {
+            let lo = if f == 2 { 0 } else { 30 };
+            let _ = self.backend.set_curve(f, "rampup", &fp.rampup, lo);
+            let _ = self.backend.set_curve(f, "rampdown", &fp.rampdown, lo);
+        }
+        if !p.power.is_empty() {
+            let _ = self.backend.set_power_mode(&p.power);
+        }
+        self.curves_for = None;
+        self.poll();
+        self.set_status(format!("loaded {}", path.display()), false);
+    }
+
+    fn reset_defaults(&mut self) {
+        let up = [[60i32, 70, 83, 95, 97], [60, 70, 83, 95, 97], [20, 60, 83, 95, 97]];
+        let down = [[40i32, 50, 80, 94, 96], [40, 50, 80, 94, 96], [0, 50, 80, 94, 96]];
+        for f in 0..3 {
+            let _ = self.backend.set_curve(f, "rampup", &up[f], 0);
+            let _ = self.backend.set_curve(f, "rampdown", &down[f], 0);
+        }
+        self.curves_for = None;
+        self.poll();
+        self.set_status("restored driver default curves", false);
+    }
+
+    // ---------------------------------------------------------------- UI
+
+}
+
+impl eframe::App for MyApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.set_visuals(theme::visuals(self.dark));
+        let p = theme::palette(self.dark);
+
+        if self.last_poll.elapsed() >= POLL {
+            self.last_poll = Instant::now();
+            self.poll();
+        }
+        let errs = self.backend.flush_due();
+        if !errs.is_empty() {
+            self.set_status(format!("{}", errs[0]), true);
+        }
+        ctx.request_repaint_after(Duration::from_millis(200));
+
+        self.top_bar(ctx, &p);
+        egui::SidePanel::left("sidebar")
+            .resizable(false)
+            .exact_width(292.0)
+            .show(ctx, |ui| self.sidebar(ui, &p));
+        egui::CentralPanel::default().show(ctx, |ui| self.center(ui, &p));
+    }
+}
+
+impl MyApp {
+    fn top_bar(&mut self, ctx: &egui::Context, p: &Palette) {
+        egui::TopBottomPanel::top("top")
+            .frame(egui::Frame::new().fill(p.panel).inner_margin(8.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::hover());
+                    ui.painter().rect_filled(rect, egui::Rounding::same(6), p.accent);
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "F",
+                        egui::FontId::proportional(13.0),
+                        p.on_accent,
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Strix Fans")
+                            .size(15.0)
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !self.status.is_empty() {
+                            ui.label(
+                                egui::RichText::new(&self.status)
+                                    .size(12.0)
+                                    .color(if self.status_err { p.amber } else { p.faint }),
+                            );
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(if self.dark { "Light theme" } else { "Dark theme" })
+                                    .small(),
+                            )
+                            .clicked()
+                        {
+                            self.dark = !self.dark;
+                        }
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("profile").size(12.0).color(p.faint));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.profile_name)
+                                .desired_width(90.0)
+                                .hint_text("name"),
+                        );
+                        if ui.add(egui::Button::new("Save").small()).clicked() {
+                            self.save_profile();
+                        }
+                        if ui.add(egui::Button::new("Load").small()).clicked() {
+                            self.load_profile();
+                        }
+                        if ui
+                            .add(egui::Button::new("Defaults").small())
+                            .on_hover_text("restore driver default curves")
+                            .clicked()
+                        {
+                            self.reset_defaults();
+                        }
+                        let home = autostart::home();
+                        let r = ui.checkbox(&mut self.autostart_on, "at login");
+                        if r.changed() {
+                            let res = if self.autostart_on {
+                                autostart::install(&home)
+                            } else {
+                                autostart::remove(&home)
+                            };
+                            match res {
+                                Ok(()) => self.set_status("autostart updated", false),
+                                Err(e) => self.set_status(format!("{}", e), true),
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.add_space(6.0);
+        // temperature card
+        let (card_rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 84.0), Sense::hover());
+        ui.painter().rect_filled(card_rect, egui::Rounding::same(10), p.panel2);
+        let temp = self.snap.as_ref().map(|s| s.temp).unwrap_or(0);
+        ui.painter().text(
+            egui::pos2(card_rect.left() + 14.0, card_rect.top() + 12.0),
+            egui::Align2::LEFT_TOP,
+            format!("{}°C", temp),
+            egui::FontId::proportional(26.0),
+            p.text,
+        );
+        ui.painter().text(
+            egui::pos2(card_rect.left() + 14.0, card_rect.top() + 44.0),
+            egui::Align2::LEFT_TOP,
+            "CPU temperature",
+            egui::FontId::proportional(11.0),
+            p.faint,
+        );
+        // sparkline
+        if self.hist.len() > 1 {
+            let w = card_rect.width() - 28.0;
+            let h = 26.0;
+            let x0 = card_rect.left() + 14.0;
+            let y0 = card_rect.top() + 52.0;
+            let maxv = self.hist.iter().copied().max().unwrap_or(1).max(1) as f32;
+            let minv = self.hist.iter().copied().min().unwrap_or(0) as f32;
+            let span = (maxv - minv).max(1.0);
+            let n = self.hist.len();
+            let pts: Vec<egui::Pos2> = self
+                .hist
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    egui::pos2(
+                        x0 + w * i as f32 / (n - 1) as f32,
+                        y0 + h - h * ((*v) as f32 - minv) / span,
+                    )
+                })
+                .collect();
+            ui.painter().add(egui::Shape::line(pts, Stroke::new(1.6, p.accent)));
+        }
+
+        ui.add_space(14.0);
+        ui.label(egui::RichText::new("Power mode").size(12.0).color(p.faint));
+        ui.add_space(4.0);
+        let cur_power = self.snap.as_ref().map(|s| s.power.clone()).unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            for (i, m) in POWER_MODES.iter().enumerate() {
+                let sel = cur_power == *m;
+                let btn = egui::Button::new(
+                        egui::RichText::new(cap(m))
+                            .size(12.0)
+                            .color(if sel { p.on_accent } else { p.text }),
+                    )
+                    .fill(if sel { p.accent } else { p.panel2 })
+                    .corner_radius(egui::Rounding::same(6));
+                if ui.add(btn).clicked() {
+                    if let Err(e) = self.backend.set_power_mode(m) {
+                        self.set_status(format!("{}", e), true);
+                    }
+                    self.poll();
+                }
+                let _ = i;
+            }
+        });
+        let idx = POWER_MODES.iter().position(|m| *m == cur_power).unwrap_or(0);
+        ui.label(
+            egui::RichText::new(POWER_DESC[idx])
+                .size(11.0)
+                .color(p.faint),
+        );
+
+        ui.add_space(14.0);
+        ui.label(egui::RichText::new("Fans").size(12.0).color(p.faint));
+        ui.add_space(4.0);
+        let rows: [(i32, String); 3] = match &self.snap {
+            Some(s) => [
+                (s.fans[0].rpm, s.fans[0].mode.clone()),
+                (s.fans[1].rpm, s.fans[1].mode.clone()),
+                (s.fans[2].rpm, s.fans[2].mode.clone()),
+            ],
+            None => [(0, String::new()), (0, String::new()), (0, String::new())],
+        };
+        for (i, (rpm, mode)) in rows.into_iter().enumerate() {
+            self.fan_row(ui, i, rpm, &mode, p);
+        }
+    }
+
+    fn fan_row(&mut self, ui: &mut Ui, i: usize, rpm: i32, mode: &str, p: &Palette) {
+        let (rect, resp) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::click());
+        let selected = self.sel == i;
+        let bg = if selected { p.accent_soft } else { p.panel };
+        ui.painter()
+            .rect_filled(rect, egui::Rounding::same(10), bg);
+        ui.painter().rect_stroke(
+            rect,
+            egui::Rounding::same(10),
+            Stroke::new(1.0, if selected { p.accent } else { p.border }),
+            egui::StrokeKind::Middle,
+        );
+        let name = FAN_NAMES[i];
+        let mode = if mode.is_empty() { "?" } else { mode };
+        ui.painter().text(
+            egui::pos2(rect.left() + 12.0, rect.top() + 10.0),
+            egui::Align2::LEFT_TOP,
+            name,
+            egui::FontId::proportional(13.0),
+            p.text,
+        );
+        ui.painter().text(
+            egui::pos2(rect.right() - 12.0, rect.top() + 10.0),
+            egui::Align2::RIGHT_TOP,
+            format!("{} RPM", rpm),
+            egui::FontId::proportional(13.0),
+            p.faint,
+        );
+        let (fg, bg2) = mode_color(p, mode);
+        let badge = Rect::from_min_size(
+            egui::pos2(rect.left() + 12.0, rect.top() + 30.0),
+            Vec2::new(52.0, 16.0),
+        );
+        ui.painter()
+            .rect_filled(badge, egui::Rounding::same(8), bg2);
+        ui.painter().text(
+            badge.center(),
+            egui::Align2::CENTER_CENTER,
+            cap(mode),
+            egui::FontId::proportional(10.0),
+            fg,
+        );
+        if resp.clicked() {
+            self.sel = i;
+            self.curves_for = None;
+            self.poll();
+        }
+    }
+
+    fn center(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(FAN_NAMES[self.sel])
+                    .size(18.0)
+                    .strong()
+                    .color(p.text),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let cur = self
+                    .snap
+                    .as_ref()
+                    .map(|s| s.fans[self.sel].mode.clone())
+                    .unwrap_or_default();
+                for m in MODES.iter().rev() {
+                    let sel = cur == *m;
+                    let btn = egui::Button::new(
+                            egui::RichText::new(cap(m))
+                                .size(12.0)
+                                .color(if sel { p.on_accent } else { p.text }),
+                        )
+                        .fill(if sel { p.accent } else { p.panel2 })
+                        .corner_radius(egui::Rounding::same(6));
+                    if ui.add(btn).clicked() {
+                        if let Err(e) = self.backend.set_mode(self.sel, m) {
+                            self.set_status(format!("{}", e), true);
+                        }
+                        self.poll();
+                    }
+                }
+            });
+        });
+        ui.add_space(10.0);
+        let mode = self
+            .snap
+            .as_ref()
+            .map(|s| s.fans[self.sel].mode.clone())
+            .unwrap_or_default();
+        match mode.as_str() {
+            "curve" => self.curve_view(ui, p),
+            "fixed" => self.fixed_view(ui, p),
+            _ => self.auto_view(ui, p),
+        }
+    }
+
+    fn auto_view(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.label(
+            egui::RichText::new(
+                "The EC firmware controls this fan automatically.\n\
+                 Switch to Fixed or Curve to take manual control.",
+            )
+            .size(13.0)
+            .color(p.faint),
+        );
+    }
+
+    fn fixed_view(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.label(
+            egui::RichText::new("Manual duty cycle")
+                .size(13.0)
+                .color(p.faint),
+        );
+        ui.add_space(18.0);
+        let level = self.snap.as_ref().map(|s| s.fans[self.sel].level).unwrap_or(0);
+        ui.horizontal(|ui| {
+            for i in 0..6 {
+                let sel = level == i as i32;
+                let btn = egui::Button::new(
+                    egui::RichText::new(format!("{}%", LEVEL_PCT[i]))
+                        .size(12.0)
+                        .color(if sel { p.on_accent } else { p.text }),
+                )
+                .fill(if sel { p.accent } else { p.panel2 })
+                .corner_radius(egui::Rounding::same(6));
+                if ui.add(btn).clicked() {
+                    if let Err(e) = self.backend.set_level(self.sel, i as i32) {
+                        self.set_status(format!("{}", e), true);
+                    }
+                    self.poll();
+                }
+                if i < 5 {
+                    ui.add_space(6.0);
+                }
+            }
+        });
+    }
+
+    /// Draggable ramp-up / ramp-down curve editor.
+    fn curve_view(&mut self, ui: &mut Ui, p: &Palette) {
+        let w = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 430.0), Sense::hover());
+        let pad = 34.0;
+        let plot = Rect::from_min_size(
+            rect.min + Vec2::new(pad, 8.0),
+            Vec2::new(rect.width() - 2.0 * pad, rect.height() - 2.0 * 8.0 - 18.0),
+        );
+        let x_of = |t: i32| plot.left() + (t - TEMP_LO) as f32 / (TEMP_HI - TEMP_LO) as f32 * plot.width();
+        let y_of = |d: u32| plot.bottom() - d as f32 / 100.0 * plot.height();
+        let t_of = |x: f32| {
+            ((x - plot.left()) / plot.width() * (TEMP_HI - TEMP_LO) as f32 + TEMP_LO as f32)
+                .round() as i32
+        };
+
+        // grid
+        for d in [20u32, 40, 60, 80, 100] {
+            let y = y_of(d);
+            ui.painter().line(
+                vec![egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+                Stroke::new(1.0, p.border),
+            );
+            ui.painter().text(
+                egui::pos2(plot.left() - 6.0, y),
+                egui::Align2::RIGHT_CENTER,
+                format!("{}%", d),
+                egui::FontId::proportional(10.0),
+                p.faint,
+            );
+        }
+        for t in [40i32, 60, 80, 100] {
+            let x = x_of(t);
+            ui.painter().line(
+                vec![egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
+                Stroke::new(1.0, p.border),
+            );
+            ui.painter().text(
+                egui::pos2(x, plot.bottom() + 10.0),
+                egui::Align2::CENTER_TOP,
+                format!("{}°", t),
+                egui::FontId::proportional(10.0),
+                p.faint,
+            );
+        }
+
+        // hysteresis bands: at level i+1 the fan holds duty between the
+        // ramp-down and ramp-up threshold for that step
+        for i in 0..5 {
+            let x0 = x_of(self.down[i].min(self.up[i]));
+            let x1 = x_of(self.up[i].max(self.down[i]));
+            let y0 = y_of(LEVEL_PCT[i + 1]);
+            let y1 = if i == 0 { y_of(0) } else { y_of(LEVEL_PCT[i]) };
+            let r = Rect::from_two_pos(egui::pos2(x0, y0), egui::pos2(x1, y1));
+            ui.painter()
+                .rect_filled(r, egui::Rounding::ZERO, p.accent.linear_multiply(0.14));
+        }
+
+        // ramp-down (dashed)
+        let mut prev = egui::pos2(x_of(TEMP_LO), y_of(0));
+        for i in 0..5 {
+            let pt = egui::pos2(x_of(self.down[i]), y_of(LEVEL_PCT[i + 1]));
+            dashed(ui, prev, pt, p.faint);
+            prev = pt;
+        }
+        // ramp-up (solid)
+        prev = egui::pos2(x_of(TEMP_LO), y_of(0));
+        for i in 0..5 {
+            let pt = egui::pos2(x_of(self.up[i]), y_of(LEVEL_PCT[i + 1]));
+            ui.painter().line(vec![prev, pt], Stroke::new(2.0, p.accent));
+            prev = pt;
+        }
+
+        // current temperature marker
+        if let Some(s) = &self.snap {
+            let t = s.temp.clamp(TEMP_LO, TEMP_HI);
+            let x = x_of(t);
+            ui.painter().line(
+                vec![egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
+                Stroke::new(1.0, p.amber),
+            );
+        }
+
+        // draggable points
+        let mut edited_up = false;
+        let mut edited_down = false;
+        for i in 0..5 {
+            let pu = egui::pos2(x_of(self.up[i]), y_of(LEVEL_PCT[i + 1]));
+            let ru = ui.interact(
+                Rect::from_center_size(pu, egui::vec2(16.0, 16.0)),
+                Id::new(("up", self.sel, i)),
+                Sense::drag(),
+            );
+            if ru.dragged() {
+                if let Some(ptr) = ui.input(|i| i.pointer.interact_pos()) {
+                    let mut v = self.up.clone();
+                    v[i] = t_of(ptr.x);
+                    self.up = v;
+                    edited_up = true;
+                }
+            }
+            let pd = egui::pos2(x_of(self.down[i]), y_of(LEVEL_PCT[i + 1]));
+            let rd = ui.interact(
+                Rect::from_center_size(pd, egui::vec2(14.0, 14.0)),
+                Id::new(("down", self.sel, i)),
+                Sense::drag(),
+            );
+            if rd.dragged() {
+                if let Some(ptr) = ui.input(|i| i.pointer.interact_pos()) {
+                    let mut v = self.down.clone();
+                    v[i] = t_of(ptr.x);
+                    self.down = v;
+                    edited_down = true;
+                }
+            }
+            ui.painter()
+                .circle_filled(pu, 4.5, p.accent);
+            ui.painter().circle_filled(pd, 3.5, p.faint);
+        }
+        if edited_up {
+            self.backend.schedule_curve(self.sel, "rampup", &self.up);
+        }
+        if edited_down {
+            self.backend.schedule_curve(self.sel, "rampdown", &self.down);
+        }
+
+        ui.label(
+            egui::RichText::new("Drag the points to set the temperature thresholds for each duty step.")
+                .size(11.0)
+                .color(p.faint),
+        );
+    }
+}
+
+fn dashed(ui: &Ui, a: egui::Pos2, b: egui::Pos2, color: Color32) {
+    let stroke = Stroke::new(1.4, color);
+    let len = (b - a).length();
+    let n = (len / 8.0).ceil() as usize;
+    if n == 0 {
+        return;
+    }
+    for k in (0..n).step_by(2) {
+        let t0 = k as f32 / n as f32;
+        let t1 = ((k + 1) as f32).min(n as f32) / n as f32;
+        ui.painter().line(
+            vec![a + (b - a) * t0, a + (b - a) * t1],
+            stroke,
+        );
+    }
+}

@@ -5,3 +5,7 @@ __pycache__/
 dev/shots/
 build/
 dist/
+
+# Added by cargo
+
+/target
