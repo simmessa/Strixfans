@@ -19,7 +19,15 @@ SQUASH_URL="http://fedora.ip-connect.info/linux/releases/44/Everything/x86_64/os
 # ---------- compile ----------
 echo ">> building"
 CMAKE_ARGS=""
-if [ -n "${QT_PREFIX:-}" ]; then CMAKE_ARGS="-DCMAKE_PREFIX_PATH=$QT_PREFIX"; fi
+if [ -n "${QT_PREFIX:-}" ]; then
+  # rpath (not runpath) so transitive Qt deps (e.g. libQt6DBus) resolve
+  # inside the prefix instead of leaking to a system Qt of a different version
+  QL="$QT_PREFIX/usr/lib64"
+  CMAKE_ARGS="-DCMAKE_PREFIX_PATH=$QT_PREFIX -DCMAKE_LIBRARY_PATH=$QL"
+  # rpath (not runpath) so transitive Qt deps (e.g. libQt6DBus) resolve
+  # inside the prefix instead of leaking to a system Qt of a different version
+  export LDFLAGS="-Wl,-rpath-link,$QL -Wl,-rpath,$QL -Wl,--disable-new-dtags"
+fi
 cmake -S "$REPO" -B "$BUILD/build" -DCMAKE_BUILD_TYPE=Release $CMAKE_ARGS >/dev/null
 cmake --build "$BUILD/build" -j"$(nproc)" >/dev/null
 BIN=$BUILD/build/strix-fans

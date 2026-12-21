@@ -28,10 +28,28 @@ The UI design was approved first as HTML mockups — see [`mockups/`](mockups/).
 
 ## Build & run
 
+**Preferred:** if your distribution provides Qt 6 dev packages, build against
+them directly:
+
 ```sh
 cmake -S . -B build
 cmake --build build -j
 ./build/strix-fans          # or ./bin/strix-fans from a checkout
+```
+
+**No root / no Qt6 packages?** `./dev/fetch-qt6.sh` downloads Qt 6 (plus the
+`libicu`/`libb2` deps) into `~/qt6`. Build with the rpath flags it prints —
+they matter: `--disable-new-dtags` forces `DT_RPATH` so transitive Qt libs
+(e.g. `libQt6DBus`) resolve inside the prefix instead of mixing with a
+system Qt of a different version, which would abort at startup with
+`version 'Qt_6.x' not found` errors.
+
+```sh
+QL=$HOME/qt6/usr/lib64
+LDFLAGS="-Wl,-rpath-link,$QL -Wl,-rpath,$QL -Wl,--disable-new-dtags" \
+  cmake -S . -B build -DCMAKE_PREFIX_PATH=$QL/cmake -DCMAKE_LIBRARY_PATH=$QL
+cmake --build build -j
+LD_LIBRARY_PATH=$QL QT_PLUGIN_PATH=$QL/qt6/plugins ./build/strix-fans
 ```
 
 The app needs root to write to the EC. If started as a normal user it relaunches
