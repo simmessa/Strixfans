@@ -75,20 +75,31 @@ fn ensure_xauth() {
 
 /// A socket file can exist after the compositor died; a real connect
 /// distinguishes live from stale (also catches root-vs-user perms).
+/// The session runtime dir of the *invoking* user: the elevated child runs
+/// as root, so /run/user/<root> would be the wrong place to look for the
+/// user's wayland socket; fall back to the owner of STRIXFANS_USER_HOME.
+fn runtime_dir() -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(r) = std::env::var_os("XDG_RUNTIME_DIR") {
+        return PathBuf::from(r);
+    }
+    if let Ok(h) = std::env::var("STRIXFANS_USER_HOME") {
+        if let Ok(m) = std::fs::metadata(&h) {
+            return PathBuf::from(format!("/run/user/{}", m.uid()));
+        }
+    }
+    PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }))
+}
+
 fn wayland_reachable(name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })));
-    std::os::unix::net::UnixStream::connect(dir.join(name)).is_ok()
+    std::os::unix::net::UnixStream::connect(runtime_dir().join(name)).is_ok()
 }
 
 fn try_wayland() -> bool {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })));
+    let runtime = runtime_dir();
     let mut best: Option<(std::time::SystemTime, String)> = None;
     if let Ok(rd) = std::fs::read_dir(&runtime) {
         for entry in rd.flatten() {
