@@ -1,0 +1,50 @@
+# Strix Fans — UI mockups
+
+Static HTML mockups for the planned Qt application that manages fans,
+curves and APU power modes exposed by the `ec_su_axb35` kernel driver
+(`/sys/class/ec_su_axb35/*`).
+
+## Viewing
+
+Open `index.html` in a browser, or via query params:
+
+- `?theme=light|dark`
+- `?view=curve|fixed|auto` — the three per-fan control views
+
+Rendered screenshots (1200×780):
+
+| view    | light                          | dark                           |
+|---------|--------------------------------|--------------------------------|
+| curve   | `light-curve.png`              | `dark-curve.png`               |
+| fixed   | `light-fixed.png`              | `dark-fixed.png`               |
+| auto    | `light-auto.png`               | `dark-auto.png`                |
+
+Re-render with:
+
+```sh
+chromium-browser --headless=new --no-sandbox --disable-gpu --hide-scrollbars \
+  --window-size=1200,780 --screenshot=light-curve.png "file://$PWD/index.html?theme=light&view=curve"
+```
+
+## Layout
+
+- **Header** — app identity, driver status pill, theme toggle, settings.
+- **Sidebar**
+  - CPU temperature (temp1) with min/max and a history sparkline.
+  - APU power mode segmented control (quiet / balanced / performance) → `apu/power_mode`.
+  - Fan list (fan1–fan3) with live RPM, mode badge, selection.
+- **Main** — selected fan: mode segmented control (auto / fixed / curve) and
+  one of three views:
+  - *Curve*: temperature→duty chart with ramp-up (solid) and ramp-down
+    (dashed) curves, draggable level points, live operating-point marker.
+    Maps to `rampup_curve` / `rampdown_curve` (5 °C thresholds each).
+  - *Fixed*: large duty slider, 0–100 % in 20 % steps → `level` (0–5).
+  - *Auto*: read-only info about EC-controlled operation.
+- **Footer** — poll interval, reset to defaults, load/save profile
+  (JSON, compatible in spirit with `/etc/ec-fan-control.json`).
+
+## Design tokens
+
+Light: bg `#f3f4f6`, panel `#fff`, border `#e5e7eb`, accent `#5457d6`.
+Dark: bg `#0d0f13`, panel `#15181e`, border `#262b35`, accent `#8b8ef8`.
+Rounded 9–16 px radii, 1 px borders, subtle shadows, system UI font.
