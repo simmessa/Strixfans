@@ -67,6 +67,15 @@ fn relaunch_root() {
 }
 
 fn main() {
+    if std::env::var_os("DISPLAY").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+        && std::env::var_os("WAYLAND_SOCKET").is_none()
+    {
+        eprintln!("Strix Fans: no display environment (DISPLAY/WAYLAND_DISPLAY unset).");
+        eprintln!("Launch from your desktop session - no sudo needed, the app");
+        eprintln!("elevates itself via pkexec and forwards the session env.");
+        std::process::exit(1);
+    }
     relaunch_root();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
