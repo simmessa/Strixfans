@@ -2,4 +2,6 @@
 __pycache__/
 *.pyc
 .pytest_cache/
-dev/shots/dist/
+dev/shots/
+build/
+dist/

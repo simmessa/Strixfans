@@ -1,7 +1,10 @@
 #!/bin/sh
-# Build a self-contained AppImage of Strix Fans. Needs no root privileges:
-# all tools (standalone CPython, appimagetool, mksquashfs) are downloaded and
-# extracted into a cache directory.
+# Build a self-contained AppImage of Strix Fans (C++/Qt6).
+#
+# Requires: cmake, a C++17 compiler and Qt6 dev packages (e.g.
+# `dnf install qt6-qtbase-devel cmake gcc-c++`). appimagetool and, when the
+# system lacks squashfs-tools, mksquashfs are downloaded/extracted into a
+# cache dir; no root privileges needed.
 set -eu
 
 REPO=$(cd "$(dirname "$0")" && pwd)
@@ -10,80 +13,53 @@ CACHE=$BUILD/cache
 DIST=$REPO/dist
 mkdir -p "$CACHE" "$DIST"
 
-PY_TAG="cpython-3.12.16+20261215-x86_64-unknown-linux-gnu-install_only_stripped"
-PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261215/${PY_TAG}.tar.gz"
 ATOOL_URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
 SQUASH_URL="http://fedora.ip-connect.info/linux/releases/44/Everything/x86_64/os/Packages/s/squashfs-tools-4.6.1-8.fc44.x86_64.rpm"
 
-# ---------- tools (cached) ----------
-if [ ! -x "$CACHE/appimagetool" ]; then
-  echo ">> downloading appimagetool"
-  curl -sL -o "$CACHE/appimagetool" "$ATOOL_URL"
-  chmod +x "$CACHE/appimagetool"
-fi
-
-if [ ! -x "$CACHE/squashfs/usr/bin/mksquashfs" ]; then
-  echo ">> extracting squashfs-tools"
-  mkdir -p "$CACHE/squashfs"
-  curl -sL -o "$CACHE/squashfs.rpm" "$SQUASH_URL"
-  (cd "$CACHE/squashfs" && rpm2cpio ../squashfs.rpm | cpio -idm --quiet)
-fi
-
-if [ ! -x "$CACHE/python/usr/bin/python3" ]; then
-  echo ">> downloading standalone CPython"
-  mkdir -p "$CACHE/python"
-  curl -sL "$PY_URL" | tar -xz -C "$CACHE/python" --strip-components=1
-fi
+# ---------- compile ----------
+echo ">> building"
+CMAKE_ARGS=""
+if [ -n "${QT_PREFIX:-}" ]; then CMAKE_ARGS="-DCMAKE_PREFIX_PATH=$QT_PREFIX"; fi
+cmake -S "$REPO" -B "$BUILD/build" -DCMAKE_BUILD_TYPE=Release $CMAKE_ARGS >/dev/null
+cmake --build "$BUILD/build" -j"$(nproc)" >/dev/null
+BIN=$BUILD/build/strix-fans
 
 # ---------- AppDir ----------
 echo ">> assembling AppDir"
 APPDIR=$BUILD/AppDir
 rm -rf "$APPDIR"
-mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib"
-cp -a "$CACHE/python/." "$APPDIR/usr/"
-PY=$APPDIR/usr/bin/python3
-SP=$APPDIR/usr/lib/python3.12/site-packages
+mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib" "$APPDIR/usr/plugins"
+cp "$BIN" "$APPDIR/usr/bin/strix-fans"
 
-echo ">> installing PySide6"
-"$PY" -m pip install -q --no-cache-dir PySide6
+echo ">> bundling Qt libraries"
+# first pass: locate the Qt lib dir; second pass: resolve transitive deps
+QLIB=$(ldd "$BIN" | awk '/libQt6Widgets\./ {print $3; exit}')
+QLIB=${QLIB:-$(ldd "$BIN" | awk '/libQt6Core\./ {print $3; exit}')}
+QLIBDIR=$(dirname "${QLIB:-/nonexistent}")
+for lib in $(LD_LIBRARY_PATH="$QLIBDIR" ldd "$BIN" | awk '{print $3}' | grep -E 'libQt6|libb2' || true); do
+  [ -f "$lib" ] && cp -L "$lib" "$APPDIR/usr/lib/"
+done
 
-echo ">> installing strixfans"
-cp -a "$REPO/strixfans" "$SP/"
-
-P=$SP/PySide6
-echo ">> pruning unused Qt modules (~450 MB -> slim)"
-# dev tools, headers, docs, QML runtime, translations
-rm -rf "$P"/include "$P"/doc "$P"/scripts "$P"/support "$P"/typesystems \
-       "$P"/designer "$P"/assistant "$P"/linguist "$P"/lrelease "$P"/lupdate \
-       "$P"/qmlls "$P"/qmlformat "$P"/qsb "$P"/svgtoqml "$P"/balsam \
-       "$P"/balsamui "$P"/Qt/qml "$P"/Qt/translations
-# module bindings we never import (large: WebEngine/Quick/Qml/3D/Multimedia/…)
-rm -f "$P"/Qt3D* "$P"/QtQuick* "$P"/QtQml* "$P"/QtWebEngine* "$P"/QtWeb* \
-      "$P"/QtMultimedia* "$P"/QtCharts* "$P"/QtGraphs* "$P"/QtDataVisualization* \
-      "$P"/QtLocation* "$P"/QtPositioning* "$P"/QtSensors* "$P"/QtSerial* \
-      "$P"/QtSql* "$P"/QtTextToSpeech* "$P"/SpatialAudio* "$P"/QtNfc* \
-      "$P"/QtBluetooth* "$P"/QtHttpServer* "$P"/QtRemoteObjects* "$P"/QtScxml* \
-      "$P"/QtStateMachine* "$P"/QtHelp* "$P"/QtConcurrent* "$P"/QtPdf* \
-      "$P"/QtDesigner* "$P"/QtUiTools* "$P"/QtTest* "$P"/QtOpenGLWidgets* \
-      "$P"/*.pyi "$P"/PySide6_*.json
-# matching native libs
-rm -f "$P"/Qt/lib/libQt6Multimedia* "$P"/Qt/lib/libQt6Qml* "$P"/Qt/lib/libQt6Quick* \
-      "$P"/Qt/lib/libQt6WebEngine* "$P"/Qt/lib/libQt63D* "$P"/Qt/lib/libQt6Charts* \
-      "$P"/Qt/lib/libQt6Graphs* "$P"/Qt/lib/libQt6DataVisualization* \
-      "$P"/Qt/lib/libQt6Location* "$P"/Qt/lib/libQt6Sensors* \
-      "$P"/Qt/lib/libQt6Serial* "$P"/Qt/lib/libQt6Sql* "$P"/Qt/lib/libQt6TextToSpeech* \
-      "$P"/Qt/lib/libQt6SpatialAudio* "$P"/Qt/lib/libQt6Nfc* "$P"/Qt/lib/libQt6Bluetooth* \
-      "$P"/Qt/lib/libQt6HttpServer* "$P"/Qt/lib/libQt6RemoteObjects* \
-      "$P"/Qt/lib/libQt6Scxml* "$P"/Qt/lib/libQt6StateMachine* "$P"/Qt/lib/libQt6Help* \
-      "$P"/Qt/lib/libQt6ShaderTools* "$P"/Qt/lib/libQt6Pdf* "$P"/Qt/lib/libQt6WebChannel*
-# optional unused plugins
-rm -rf "$P"/Qt/plugins/certificatestores 2>/dev/null || true
+PLUG=""
+LIBDIR=$(dirname "$(ldd "$BIN" | awk '/libQt6Core\./ {print $3; exit}')")
+for cand in "$LIBDIR/qt6/plugins" /usr/lib64/qt6/plugins /usr/lib/qt6/plugins; do
+  if [ -d "$cand/platforms" ]; then PLUG=$cand; break; fi
+done
+if [ -n "$PLUG" ]; then
+  for p in platforms imageformats styles iconengines; do
+    [ -d "$PLUG/$p" ] && cp -r "$PLUG/$p" "$APPDIR/usr/plugins/"
+  done
+else
+  echo "   warning: Qt plugin dir not found, AppImage may need host Qt plugins" >&2
+fi
 
 # ---------- AppRun / desktop / icon ----------
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh
 HERE=$(dirname "$(readlink -f "$0")")
-exec "$HERE/usr/bin/python3" -m strixfans "$@"
+export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export QT_PLUGIN_PATH="$HERE/usr/plugins"
+exec "$HERE/usr/bin/strix-fans" "$@"
 EOF
 chmod +x "$APPDIR/AppRun"
 
@@ -101,10 +77,27 @@ Terminal=false
 Categories=System;HardwareSettings;
 EOF
 
+# ---------- tools (cached) ----------
+if [ ! -x "$CACHE/appimagetool" ]; then
+  echo ">> downloading appimagetool"
+  curl -sL -o "$CACHE/appimagetool" "$ATOOL_URL"
+  chmod +x "$CACHE/appimagetool"
+fi
+MKPATH="$PATH"
+if ! command -v mksquashfs >/dev/null 2>&1; then
+  if [ ! -x "$CACHE/squashfs/usr/bin/mksquashfs" ]; then
+    echo ">> extracting squashfs-tools"
+    mkdir -p "$CACHE/squashfs"
+    curl -sL -o "$CACHE/squashfs.rpm" "$SQUASH_URL"
+    (cd "$CACHE/squashfs" && rpm2cpio ../squashfs.rpm | cpio -idm --quiet)
+  fi
+  MKPATH="$CACHE/squashfs/usr/bin:$PATH"
+fi
+
 # ---------- pack ----------
 echo ">> packing AppImage"
 ARCH=x86_64 \
-PATH="$CACHE/squashfs/usr/bin:$PATH" \
+PATH="$MKPATH" \
 APPIMAGE_EXTRACT_AND_RUN=1 \
 "$CACHE/appimagetool" "$APPDIR" "$DIST/Strix-Fans-x86_64.AppImage"
 

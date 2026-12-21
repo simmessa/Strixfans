@@ -1,8 +1,9 @@
 # Strix Fans
 
-A modern, minimal Qt application for the [ec_su_axb35](https://github.com/cmetz/ec-su_axb35-linux)
-embedded-controller driver on Sixunited AXB35-02 boards (GMKtec EVO-X2, Bosgame M5,
-Corsair AI Workstation 300, …), i.e. Strix Halo mini PCs.
+A modern, minimal Qt 6 (C++ Widgets) application for the
+[ec_su_axb35](https://github.com/cmetz/ec-su_axb35-linux) embedded-controller
+driver on Sixunited AXB35-02 boards (GMKtec EVO-X2, Bosgame M5, Corsair AI
+Workstation 300, …), i.e. Strix Halo mini PCs.
 
 View and manage:
 
@@ -21,32 +22,16 @@ The UI design was approved first as HTML mockups — see [`mockups/`](mockups/).
 
 - Linux with the `ec_su_axb35` kernel module loaded
   (`/sys/class/ec_su_axb35/…`)
-- Python 3.10+ and [PySide6](https://pypi.org/project/PySide6/) (Qt 6)
+- C++17 compiler, CMake ≥ 3.19, Qt 6 base dev packages
+  (e.g. `sudo dnf install qt6-qtbase-devel cmake gcc-c++`)
 - root privileges to *write* the sysfs knobs (reads work unprivileged)
 
-## AppImage
-
-A self-contained AppImage (bundled CPython + PySide6, ~105 MB) can be built with
-`./build-appimage.sh` (no root needed; downloads tools into /tmp cache) and lands in
-`dist/Strix-Fans-x86_64.AppImage`.
+## Build & run
 
 ```sh
-./build-appimage.sh
-chmod +x dist/Strix-Fans-x86_64.AppImage
-./dist/Strix-Fans-x86_64.AppImage
-```
-
-Running it as a normal user triggers the same pkexec elevation as the venv run, and
-the in-app **Launch at login** toggle then points the autostart entry at the AppImage
-itself. On systems without FUSE, extract once with `--appimage-extract` and run
-`squashfs-root/AppRun`.
-
-## Run
-
-```sh
-python3 -m venv .venv
-.venv/bin/pip install PySide6
-.venv/bin/python -m strixfans        # or ./bin/strix-fans
+cmake -S . -B build
+cmake --build build -j
+./build/strix-fans          # or ./bin/strix-fans from a checkout
 ```
 
 The app needs root to write to the EC. If started as a normal user it relaunches
@@ -56,7 +41,7 @@ directly with `sudo strix-fans`.
 Optional system-wide launcher (also what the autostart entry prefers):
 
 ```sh
-sudo install -m 755 bin/strix-fans /usr/local/bin/strix-fans
+sudo install -m 755 build/strix-fans /usr/local/bin/strix-fans
 ```
 
 ### Launch at login / boot
@@ -66,16 +51,41 @@ Gear menu (⚙) → **Launch at login** writes
 boot this gives startup-on-boot; the session entry runs unprivileged and the app
 elevates via pkexec as above.
 
+## AppImage
+
+`./build-appimage.sh` produces a self-contained `dist/Strix-Fans-x86_64.AppImage`
+(~12 MB: bundles the Qt libraries and platform plugins; appimagetool and
+squashfs-tools are fetched/cached automatically, no root needed). Pass
+`QT_PREFIX=<cmake prefix>` if Qt lives in a non-standard location.
+
+```sh
+./build-appimage.sh
+chmod +x dist/Strix-Fans-x86_64.AppImage && ./dist/Strix-Fans-x86_64.AppImage
+```
+
+Running it as a normal user triggers the same pkexec elevation, and the in-app
+**Launch at login** toggle then points the autostart entry at the AppImage itself.
+On systems without FUSE, extract once with `--appimage-extract` and run
+`squashfs-root/AppRun`.
+
 ## Development
 
 ```sh
-.venv/bin/python -m pytest tests/ -q      # unit + offscreen UI smoke tests
-.venv/bin/python dev/screenshot.py dark curve   # render UI offscreen to dev/shots/
+cd build && ctest --output-on-failure      # backend unit tests
+./build/strix-fans --screenshot out.png    # offscreen render (no display needed)
 ```
 
-`dev/screenshot.py` runs the real Qt UI against a fake sysfs tree
-(`tests/fakesysfs.py`) with `QT_QPA_PLATFORM=offscreen`, so the layout can be
-checked without hardware or a display.
+`--screenshot` forces `QT_QPA_PLATFORM=offscreen`, polls once and saves the window
+to a PNG. Point `STRIXFANS_SYSFS` at a fake sysfs tree to try it without hardware:
+
+```sh
+mkdir -p /tmp/sys/temp1 /tmp/sys/apu /tmp/sys/fan1
+echo 62 > /tmp/sys/temp1/temp; echo 38 > /tmp/sys/temp1/min; echo 84 > /tmp/sys/temp1/max
+echo balanced > /tmp/sys/apu/power_mode
+echo curve > /tmp/sys/fan1/mode; echo 1 > /tmp/sys/fan1/level; echo 2450 > /tmp/sys/fan1/rpm
+echo 60,70,83,95,97 > /tmp/sys/fan1/rampup_curve; echo 40,50,80,94,96 > /tmp/sys/fan1/rampdown_curve
+STRIXFANS_SYSFS=/tmp/sys ./build/strix-fans --screenshot /tmp/shot.png
+```
 
 ## Layout of the UI
 
@@ -85,6 +95,20 @@ checked without hardware or a display.
 | sidebar | CPU temperature + sparkline, APU power mode, fan list with RPM/mode badges |
 | main    | selected fan: mode switch + curve editor / fixed-duty slider / auto info |
 | footer  | poll interval, reset to defaults, load/save profile |
+
+## Source layout
+
+```
+src/main.cpp        entry point, pkexec relaunch, --screenshot
+src/backend.*       sysfs read/write, debounced curve writes
+src/curvewidget.*   draggable ramp-up/ramp-down curve editor
+src/mainwindow.*    window layout (sidebar / views / footer)
+src/theme.*         light/dark palettes + QSS
+src/autostart.*     launch-at-login .desktop entry
+src/profile.*       JSON profile save/load
+tests/              ctest unit tests (backend)
+mockups/            approved HTML mockups + renders
+```
 
 ## Notes on the EC interface
 
