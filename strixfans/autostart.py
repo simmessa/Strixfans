@@ -39,6 +39,9 @@ def invoker_home() -> Path:
 
 def launcher_command() -> str:
     """Command the .desktop entry should run."""
+    appimage = os.environ.get("APPIMAGE")
+    if appimage:
+        return f'"{appimage}"'
     wrapper = Path("/usr/local/bin/strix-fans")
     if wrapper.exists():
         return str(wrapper)

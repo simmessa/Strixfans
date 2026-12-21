@@ -24,6 +24,23 @@ The UI design was approved first as HTML mockups — see [`mockups/`](mockups/).
 - Python 3.10+ and [PySide6](https://pypi.org/project/PySide6/) (Qt 6)
 - root privileges to *write* the sysfs knobs (reads work unprivileged)
 
+## AppImage
+
+A self-contained AppImage (bundled CPython + PySide6, ~105 MB) can be built with
+`./build-appimage.sh` (no root needed; downloads tools into /tmp cache) and lands in
+`dist/Strix-Fans-x86_64.AppImage`.
+
+```sh
+./build-appimage.sh
+chmod +x dist/Strix-Fans-x86_64.AppImage
+./dist/Strix-Fans-x86_64.AppImage
+```
+
+Running it as a normal user triggers the same pkexec elevation as the venv run, and
+the in-app **Launch at login** toggle then points the autostart entry at the AppImage
+itself. On systems without FUSE, extract once with `--appimage-extract` and run
+`squashfs-root/AppRun`.
+
 ## Run
 
 ```sh
