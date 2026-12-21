@@ -1,0 +1,9 @@
+#!/bin/sh
+# Launcher for a source checkout of Strix Fans.
+here=$(cd "$(dirname "$0")/.." && pwd)
+if [ -x "$here/.venv/bin/python" ]; then
+  PY="$here/.venv/bin/python"
+else
+  PY="$(command -v python3)"
+fi
+exec env PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" "$PY" -m strixfans "$@"
