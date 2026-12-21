@@ -86,6 +86,14 @@ Running it as a normal user triggers the same pkexec elevation, and the in-app
 On systems without FUSE, extract once with `--appimage-extract` and run
 `squashfs-root/AppRun`.
 
+**If nothing opens:** run it from a terminal to see the error. Common causes:
+
+- the polkit prompt was cancelled or never appeared — approve the
+  authentication dialog, or run `sudo strix-fans` from a terminal
+- no FUSE support — use `--appimage-extract` as above
+- a stale `~/qt6` prefix leaking into `LD_LIBRARY_PATH` — `unset LD_LIBRARY_PATH`
+  before launching, since the AppImage ships its own Qt
+
 ## Development
 
 ```sh

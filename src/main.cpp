@@ -1,6 +1,8 @@
 #include <QApplication>
 #include <QDir>
 #include <QFile>
+#include <QGuiApplication>
+#include <QMessageBox>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QSettings>
@@ -24,11 +26,13 @@ QString selfPath() {
         QFile(QStringLiteral("/proc/self/exe")).symLinkTarget().toUtf8().constData());
 }
 
-void relaunchRoot() {
-    if (geteuid() == 0) return;
+// 0 = running as root (or nothing to do), <0 = elevation failed; the
+// caller shows a dialog instead of dying silently.
+int relaunchRoot() {
+    if (geteuid() == 0) return 0;
     if (qEnvironmentVariableIsSet("STRIXFANS_NO_PKEXEC")) {
         qWarning("Strix Fans needs root to write the EC sysfs; run: sudo strix-fans");
-        ::exit(1);
+        return -1;
     }
     const QProcessEnvironment sys = QProcessEnvironment::systemEnvironment();
     QProcessEnvironment env;
@@ -43,9 +47,14 @@ void relaunchRoot() {
     proc.start(QStringLiteral("pkexec"), QStringList{selfPath()});
     if (!proc.waitForStarted(3000)) {
         qWarning("pkexec not found; run Strix Fans with: sudo strix-fans");
-        ::exit(1);
+        return -2;
     }
-    ::exit(0);
+    // stay alive while the elevated child runs; propagate a visible error
+    // if the user cancelled the polkit prompt or the child failed to start
+    proc.waitForFinished(-1);
+    const int code = proc.exitStatus() == QProcess::NormalExit ? proc.exitCode() : -3;
+    if (code != 0) qWarning("elevated Strix Fans exited with %d", code);
+    return code == 0 ? 0 : -3;
 }
 
 }  // namespace
@@ -63,11 +72,38 @@ int main(int argc, char **argv) {
 
     if (screenshot) {
         qputenv("QT_QPA_PLATFORM", "offscreen");
-    } else {
-        relaunchRoot();
     }
 
     QApplication app(argc, argv);
+
+    if (!screenshot) {
+        const int rc = relaunchRoot();
+        if (rc != 0) {
+            QString why = QStringLiteral(
+                "Strix Fans needs root access to write the EC fan-control "
+                "sysfs, but elevation failed.");
+            if (rc == -2) {
+                why = QStringLiteral(
+                    "pkexec was not found. Run Strix Fans from a terminal "
+                    "with:  sudo strix-fans");
+            } else if (rc == -1) {
+                why = QStringLiteral(
+                    "pkexec is unavailable in this session. Run Strix Fans "
+                    "from a terminal with:  sudo strix-fans");
+            } else if (rc == -3) {
+                why = QStringLiteral(
+                    "The polkit prompt was cancelled or failed. Re-launching "
+                    "and approving the authentication prompt is required.");
+            }
+            if (QGuiApplication::platformName() == QLatin1String("offscreen")) {
+                qWarning("%s", qUtf8Printable(why));
+            } else {
+                // modal: blocks until the user dismisses it, then exit
+                QMessageBox::critical(nullptr, QStringLiteral("Strix Fans"), why);
+            }
+            return 1;
+        }
+    }
     app.setApplicationName(QStringLiteral("Strix Fans"));
     app.setOrganizationName(QStringLiteral("StrixFans"));
 
