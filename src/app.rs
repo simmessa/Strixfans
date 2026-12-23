@@ -654,7 +654,7 @@ impl MyApp {
                 );
                 ui.add_space(8.0);
                 ui.colored_label(p.accent, egui::RichText::new("temp").size(10.0));
-                ui.colored_label(p.green, egui::RichText::new("cpu %").size(10.0));
+                ui.colored_label(p.green, egui::RichText::new("load").size(10.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if running {
                         let (rect, _) =
@@ -714,6 +714,7 @@ impl MyApp {
                 let tmax = *temps.iter().max().unwrap_or(&100);
                 let y_lo = (tmin - 5).max(0);
                 let y_hi = (tmax + 5).max(y_lo + 10);
+                let lmax = crate::bench::load_scale(&samples);
                 let x_of = |s: u64| left + (right - left) * (s as f32 / dur).min(1.0);
                 let y_of = |t: i32| {
                     bottom - (bottom - top) * ((t - y_lo) as f32 / (y_hi - y_lo) as f32)
@@ -738,7 +739,7 @@ impl MyApp {
                     ui.painter().text(
                         egui::pos2(right + 6.0, y),
                         egui::Align2::LEFT_CENTER,
-                        format!("{}", 100 - 25 * i),
+                        format!("{}", (lmax * (4 - i) as f32 / 4.0).round() as i32),
                         egui::FontId::proportional(10.0),
                         p.faint,
                     );
@@ -758,12 +759,14 @@ impl MyApp {
                         p.faint,
                     );
                 }
-                let y_cpu = |c: u8| bottom - (bottom - top) * c as f32 / 100.0;
+                let y_load = |l: f32| {
+                    bottom - (bottom - top) * (l / lmax).clamp(0.0, 1.0)
+                };
                 for pair in samples.windows(2) {
                     ui.painter().line(
                         vec![
-                            egui::pos2(x_of(pair[0].0), y_cpu(pair[0].2)),
-                            egui::pos2(x_of(pair[1].0), y_cpu(pair[1].2)),
+                            egui::pos2(x_of(pair[0].0), y_load(pair[0].2)),
+                            egui::pos2(x_of(pair[1].0), y_load(pair[1].2)),
                         ],
                         Stroke::new(2.0, p.green),
                     );
@@ -787,7 +790,7 @@ impl MyApp {
 
         // stats row
         let fmt = |s: u64| format!("{}:{:02}", s / 60, s % 60);
-        let (current, max, avg, cpu) = if samples.is_empty() {
+        let (current, max, avg, load) = if samples.is_empty() {
             (
                 "—".to_string(),
                 "—".to_string(),
@@ -800,7 +803,7 @@ impl MyApp {
                 format!("{} °C", temps[temps.len() - 1]),
                 format!("{} °C", temps.iter().max().unwrap()),
                 format!("{} °C", temps.iter().sum::<i32>() / temps.len() as i32),
-                format!("{} %", samples[samples.len() - 1].2),
+                format!("{:.1}", samples[samples.len() - 1].2),
             )
         };
         let elapsed = self
@@ -812,7 +815,7 @@ impl MyApp {
             ("CURRENT", current),
             ("MAX", max),
             ("AVERAGE", avg),
-            ("CPU", cpu),
+            ("LOAD", load),
             ("ELAPSED", elapsed),
         ];
         ui.horizontal(|ui| {

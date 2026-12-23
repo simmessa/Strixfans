@@ -31,46 +31,29 @@ fn burn(stop: &AtomicBool, until: Instant, seed: u64) {
 pub struct BenchRun {
     pub started: Instant,
     pub duration: Duration,
-    samples: Arc<Mutex<Vec<(u64, i32, u8)>>>,
+    samples: Arc<Mutex<Vec<(u64, i32, f32)>>>,
     stop: Arc<AtomicBool>,
     handles: Vec<JoinHandle<()>>,
     joined: bool,
 }
 
-/// Parse the aggregate `cpu` line of /proc/stat into its jiffy counters.
-fn parse_cpu_line(s: &str) -> Option<Vec<u64>> {
-    let line = s.lines().next()?;
-    if !line.starts_with("cpu") {
-        return None;
-    }
-    line.split_whitespace()
-        .skip(1)
-        .map(|x| x.parse::<u64>().ok())
-        .collect()
+/// The 1-minute system load average (first field of /proc/loadavg).
+fn parse_loadavg(s: &str) -> Option<f32> {
+    s.split_whitespace().next()?.parse().ok()
 }
 
-/// Busy percentage between two /proc/stat samples (idle+iowait are idle).
-fn pct_delta(prev: &[u64], cur: &[u64]) -> u8 {
-    let n = prev.len().min(cur.len()).min(8);
-    let (mut busy, mut total) = (0u64, 0u64);
-    for i in 0..n {
-        let d = cur[i].saturating_sub(prev[i]);
-        total += d;
-        if i != 3 && i != 4 {
-            busy += d;
-        }
-    }
-    if total == 0 {
-        return 0;
-    }
-    (100 * busy / total).min(100) as u8
+/// Right-axis maximum for the load curve: a little headroom over the
+/// highest sample, at least 4.
+pub fn load_scale(samples: &[(u64, i32, f32)]) -> f32 {
+    let m = samples.iter().fold(0.0f32, |a, s| a.max(s.2));
+    (m * 1.25).ceil().max(4.0)
 }
 
 impl BenchRun {
     /// Start `duration` seconds of load; `root` overrides the sysfs path
     /// (used by tests).
     pub fn start(duration: Duration, root: Option<std::path::PathBuf>) -> Self {
-        let samples: Arc<Mutex<Vec<(u64, i32, u8)>>> = Arc::new(Mutex::new(Vec::new()));
+        let samples: Arc<Mutex<Vec<(u64, i32, f32)>>> = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let mut handles = Vec::new();
         let cores = std::thread::available_parallelism()
@@ -98,26 +81,19 @@ impl BenchRun {
                         Some(r) => Backend::with_root(r.clone()),
                         None => Backend::new(),
                     };
-                    let mut prev = parse_cpu_line(
-                        &std::fs::read_to_string("/proc/stat").unwrap_or_default(),
-                    );
                     while !stop2.load(Ordering::Relaxed) {
                         if started.elapsed() > duration + Duration::from_secs(2) {
                             break;
                         }
                         if let Ok(t) = backend.read_temp() {
                             let s = started.elapsed().as_secs();
-                            let cur = parse_cpu_line(
-                                &std::fs::read_to_string("/proc/stat").unwrap_or_default(),
-                            );
-                            let pct = match (&prev, &cur) {
-                                (Some(p), Some(c)) => pct_delta(p, c),
-                                _ => 0,
-                            };
-                            prev = cur;
+                            let load = parse_loadavg(
+                                &std::fs::read_to_string("/proc/loadavg").unwrap_or_default(),
+                            )
+                            .unwrap_or(0.0);
                             if let Ok(mut v) = samples2.lock() {
                                 if v.last().map(|(l, ..)| *l < s).unwrap_or(true) {
-                                    v.push((s, t, pct));
+                                    v.push((s, t, load));
                                 }
                             }
                         }
@@ -160,7 +136,7 @@ impl BenchRun {
         }
     }
 
-    pub fn samples(&self) -> Vec<(u64, i32, u8)> {
+    pub fn samples(&self) -> Vec<(u64, i32, f32)> {
         self.samples.lock().map(|v| v.clone()).unwrap_or_default()
     }
 }
@@ -361,12 +337,11 @@ impl Canvas {
 }
 
 /// Render the recorded graph to a PNG file under `dir`.
-pub fn save_png(
-    samples: &[(u64, i32, u8)],
+pub fn encode(
+    samples: &[(u64, i32, f32)],
     duration_secs: u64,
     p: &Palette,
-    dir: &std::path::Path,
-) -> Result<std::path::PathBuf, String> {
+) -> Result<Vec<u8>, String> {
     if samples.is_empty() {
         return Err("no samples to save".into());
     }
@@ -395,8 +370,8 @@ pub fn save_png(
 
     cv.text(left - 8, 16, "CPU temperature vs time", text, 2);
     // legend, top right
-    cv.text(right - 24, 16, "cpu", green, 2);
-    cv.text(right - 24 - 48 - 24, 16, "temp", accent, 2);
+    cv.text(right - 36, 16, "load", green, 2);
+    cv.text(right - 36 - 48 - 24, 16, "temp", accent, 2);
 
     // grid + y labels
     for i in 0..=4 {
@@ -407,10 +382,17 @@ pub fn save_png(
         }
         cv.text(left - 44, y - 7, &format!("{}°C", t), text, 2);
     }
-    // right axis: cpu percent
+    // right axis: system load, auto-scaled
+    let lmax = load_scale(samples);
     for i in 0..=4 {
         let y = top + (bottom - top) * i as i64 / 4;
-        cv.text(right + 8, y - 7, &format!("{}", 100 - 25 * i), text, 2);
+        cv.text(
+            right + 8,
+            y - 7,
+            &format!("{}", (lmax * (4 - i) as f32 / 4.0).round() as i32),
+            text,
+            2,
+        );
     }
     // x ticks
     for i in 0..=4 {
@@ -427,14 +409,14 @@ pub fn save_png(
         cv.text(x - 10, bottom + 12, &label, text, 2);
     }
 
-    // curves: cpu (green, 0-100 right axis) under temperature (accent)
-    let y_cpu = |c: u8| bottom - (bottom - top) * c as i64 / 100;
+    // curves: load (green, right axis) under temperature (accent)
+    let y_load = |l: f32| bottom - (bottom - top) * (l / lmax).clamp(0.0, 1.0) as i64;
     for pair in samples.windows(2) {
         cv.line(
             x_of(pair[0].0),
-            y_cpu(pair[0].2),
+            y_load(pair[0].2),
             x_of(pair[1].0),
-            y_cpu(pair[1].2),
+            y_load(pair[1].2),
             green,
         );
     }
@@ -452,16 +434,37 @@ pub fn save_png(
         }
     }
 
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("creating {}: {}", dir.display(), e))?;
+    Ok(png_encode(w, h, &cv.px))
+}
+
+/// Write the graph PNG to a timestamped file under `dir`.
+pub fn save_png(
+    samples: &[(u64, i32, f32)],
+    duration_secs: u64,
+    p: &Palette,
+    dir: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let bytes = encode(samples, duration_secs, p)?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {}", dir.display(), e))?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let path = dir.join(format!("strix-fans-benchmark-{}.png", now));
-    std::fs::write(&path, png_encode(w, h, &cv.px))
-        .map_err(|e| format!("writing {}: {}", path.display(), e))?;
+    std::fs::write(&path, bytes).map_err(|e| format!("writing {}: {}", path.display(), e))?;
     Ok(path)
+}
+
+/// Write the graph PNG to an exact path (file-dialog destination).
+pub fn save_png_to(
+    samples: &[(u64, i32, f32)],
+    duration_secs: u64,
+    p: &Palette,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let bytes = encode(samples, duration_secs, p)?;
+    std::fs::write(path, bytes).map_err(|e| format!("writing {}: {}", path.display(), e))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -492,19 +495,18 @@ mod tests {
     }
 
     #[test]
-    fn cpu_pct_from_proc_stat_delta() {
-        let a = parse_cpu_line("cpu  100 0 50 800 40 0 0 0 0 0\n").unwrap();
-        let b = parse_cpu_line("cpu  180 0 60 820 50 0 0 0 0 0\n").unwrap();
-        // busy delta 80+10=90 of total delta 120
-        assert_eq!(pct_delta(&a, &b), 75);
-        assert!(parse_cpu_line("not a cpu line").is_none());
+    fn loadavg_parses_first_field() {
+        assert_eq!(parse_loadavg("3.25 2.00 1.50 2/345 999"), Some(3.25));
+        assert_eq!(parse_loadavg("garbage"), None);
+        let s = vec![(0, 50, 1.0), (1, 50, 9.0)];
+        assert_eq!(load_scale(&s), 12.0); // 9 * 1.25 = 11.25 -> ceil 12
     }
 
     #[test]
     fn png_is_well_formed() {
-        let samples: Vec<(u64, i32, u8)> =
+        let samples: Vec<(u64, i32, f32)> =
             (0..60u64)
-                .map(|i| (i, 50 + (i as i32) / 6, (90 + (i % 3)) as u8))
+                .map(|i| (i, 50 + (i as i32) / 6, 8.0 + (i % 3) as f32))
                 .collect();
         let dir = std::env::temp_dir().join(format!("sf-bench-png-{}", std::process::id()));
         let p = crate::theme::palette(false);
