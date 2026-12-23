@@ -69,11 +69,18 @@ if ! command -v mksquashfs >/dev/null 2>&1; then
 fi
 
 # ---------- pack ----------
+# Pack to a temporary name first: the kernel refuses to open a running
+# executable for writing (ETXTBSY), so rebuilding while the old AppImage
+# is still mounted would fail. rename(2) over a running executable is
+# allowed, so swapping the directory entry afterwards always works.
 echo ">> packing AppImage"
+TMP="$DIST/.Strix-Fans-x86_64.AppImage.tmp"
+rm -f "$TMP"
 ARCH=x86_64 \
 PATH="$MKPATH" \
 APPIMAGE_EXTRACT_AND_RUN=1 \
-"$CACHE/appimagetool" "$APPDIR" "$DIST/Strix-Fans-x86_64.AppImage"
+"$CACHE/appimagetool" "$APPDIR" "$TMP"
+mv -f "$TMP" "$DIST/Strix-Fans-x86_64.AppImage"
 
 echo ">> done: $DIST/Strix-Fans-x86_64.AppImage"
 ls -lh "$DIST/Strix-Fans-x86_64.AppImage"

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use crate::autostart;
 use crate::curve::{constrain_curve, format_curve, parse_curve, SysfsError};
 
 pub const FAN_NAMES: [&str; 3] = ["CPU fan 1", "CPU fan 2", "System fan"];
@@ -34,6 +35,35 @@ type Pending = HashMap<(usize, &'static str), (Vec<i32>, Instant)>;
 fn logged_error(message: String) -> SysfsError {
     crate::log_error(&message);
     SysfsError(message)
+}
+
+/// Path of the binary pkexec should execute as root. An AppImage's FUSE
+/// mount lives only in the user's mount namespace, so polkitd cannot see
+/// (or execute) a binary inside it; copy it to a stable user-owned path
+/// instead. pkexec accepts user-owned programs at stable paths.
+fn helper_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    if !exe.to_string_lossy().contains(".mount_") {
+        return Some(exe);
+    }
+    let dest = autostart::home().join(".local/share/strix-fans/strix-fans");
+    if let Some(dir) = dest.parent() {
+        if let Err(e) = fs::create_dir_all(dir) {
+            crate::log_error(format!("creating helper dir {}: {}", dir.display(), e));
+        }
+    }
+    let src_t = fs::metadata(&exe).and_then(|m| m.modified()).ok();
+    let dst_t = fs::metadata(&dest).and_then(|m| m.modified()).ok();
+    if dst_t.map(|d| src_t <= Some(d)).unwrap_or(false) {
+        return Some(dest); // existing copy is already fresh
+    }
+    match fs::copy(&exe, &dest) {
+        Ok(_) => Some(dest),
+        Err(e) => {
+            crate::log_error(format!("copying helper to {}: {}", dest.display(), e));
+            Some(exe)
+        }
+    }
 }
 
 /// Parse a sysfs integer, logging (instead of silently swallowing) any
@@ -68,13 +98,7 @@ impl Backend {
             helper: if fake {
                 None
             } else {
-                match std::env::current_exe() {
-                    Ok(exe) => Some(exe),
-                    Err(e) => {
-                        crate::log_error(format!("locating elevated helper: {}", e));
-                        None
-                    }
-                }
+                helper_exe()
             },
         }
     }
