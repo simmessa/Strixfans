@@ -47,7 +47,7 @@ cargo test
 ## AppImage
 
 ```sh
-./build-appimage.sh            # → dist/Strix-Fans-x86_64.AppImage (~5 MB)
+./build-appimage.sh            # → dist/Strix-Fans-v<version>-x86_64.AppImage (~5 MB)
 ```
 
 Nothing is bundled except the binary itself; appimagetool/mksquashfs are

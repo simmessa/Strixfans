@@ -74,13 +74,15 @@ fi
 # is still mounted would fail. rename(2) over a running executable is
 # allowed, so swapping the directory entry afterwards always works.
 echo ">> packing AppImage"
-TMP="$DIST/.Strix-Fans-x86_64.AppImage.tmp"
+VER=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
+OUT="Strix-Fans-v${VER}-x86_64.AppImage"
+TMP="$DIST/.$OUT.tmp"
 rm -f "$TMP"
 ARCH=x86_64 \
 PATH="$MKPATH" \
 APPIMAGE_EXTRACT_AND_RUN=1 \
 "$CACHE/appimagetool" "$APPDIR" "$TMP"
-mv -f "$TMP" "$DIST/Strix-Fans-x86_64.AppImage"
+mv -f "$TMP" "$DIST/$OUT"
 
-echo ">> done: $DIST/Strix-Fans-x86_64.AppImage"
-ls -lh "$DIST/Strix-Fans-x86_64.AppImage"
+echo ">> done: $DIST/$OUT"
+ls -lh "$DIST/$OUT"
