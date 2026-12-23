@@ -50,6 +50,16 @@ it with `--appimage-extract` and use `squashfs-root/AppRun`. The in-app
 **at login** toggle points the autostart entry at the AppImage when run from
 one.
 
+## Logging
+
+Every error — sysfs reads/writes, pkexec failures, profile/autostart IO,
+curve parse problems — is appended to `~/.cache/strix-fans.log` (override
+the location with `STRIXFANS_LOG=/path/to/file` for isolated diagnostics).
+
+```sh
+tail -f ~/.cache/strix-fans.log
+```
+
 ## EC interface
 
 `/sys/class/ec_su_axb35/`:

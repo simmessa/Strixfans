@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::curve::SysfsError;
 
+fn logged_error(message: String) -> SysfsError {
+    crate::log_error(&message);
+    SysfsError(message)
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct FanProfile {
     pub rampup: Vec<i32>,
@@ -20,13 +25,22 @@ pub struct Profile {
 }
 
 pub fn save(path: &Path, p: &Profile) -> Result<(), SysfsError> {
-    let s = serde_json::to_string_pretty(p).map_err(|e| SysfsError(e.to_string()))?;
-    fs::write(path, s).map_err(|e| SysfsError(format!("writing {}: {}", path.display(), e)))
+    let s = serde_json::to_string_pretty(p)
+        .map_err(|e| logged_error(e.to_string()))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            logged_error(format!("creating {}: {}", parent.display(), e))
+        })?;
+    }
+    fs::write(path, s)
+        .map_err(|e| logged_error(format!("writing {}: {}", path.display(), e)))
 }
 
 pub fn load(path: &Path) -> Result<Profile, SysfsError> {
-    let s = fs::read_to_string(path).map_err(|e| SysfsError(format!("reading {}: {}", path.display(), e)))?;
-    serde_json::from_str(&s).map_err(|e| SysfsError(e.to_string()))
+    let s = fs::read_to_string(path).map_err(|e| {
+        logged_error(format!("reading {}: {}", path.display(), e))
+    })?;
+    serde_json::from_str(&s).map_err(|e| logged_error(e.to_string()))
 }
 
 #[cfg(test)]

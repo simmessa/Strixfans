@@ -22,7 +22,10 @@ pub fn launcher_command() -> String {
     }
     match std::env::current_exe() {
         Ok(p) => format!("\"{}\"", p.display()),
-        Err(_) => "strix-fans".to_string(),
+        Err(e) => {
+            crate::log_error(format!("locating launcher executable: {}", e));
+            "strix-fans".to_string()
+        }
     }
 }
 
@@ -33,7 +36,14 @@ pub fn desktop_path(home: &Path) -> PathBuf {
 pub fn install(home: &Path) -> std::io::Result<()> {
     let path = desktop_path(home);
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+        fs::create_dir_all(dir).map_err(|e| {
+            crate::log_error(format!(
+                "creating autostart directory {}: {}",
+                dir.display(),
+                e
+            ));
+            e
+        })?;
     }
     fs::write(
         &path,
@@ -48,18 +58,34 @@ pub fn install(home: &Path) -> std::io::Result<()> {
             launcher_command()
         ),
     )
+    .map_err(|e| {
+        crate::log_error(format!("writing autostart entry {}: {}", path.display(), e));
+        e
+    })
 }
 
 pub fn remove(home: &Path) -> std::io::Result<()> {
-    match fs::remove_file(desktop_path(home)) {
+    let path = desktop_path(home);
+    match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+        Err(e) => {
+            crate::log_error(format!("removing autostart entry {}: {}", path.display(), e));
+            Err(e)
+        }
     }
 }
 
 pub fn is_installed(home: &Path) -> bool {
-    desktop_path(home).exists()
+    let path = desktop_path(home);
+    match fs::metadata(&path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            crate::log_error(format!("checking autostart entry {}: {}", path.display(), e));
+            false
+        }
+    }
 }
 
 #[cfg(test)]

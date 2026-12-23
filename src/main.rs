@@ -9,20 +9,38 @@ use std::path::PathBuf;
 
 /// Append to a user-readable log; desktop launchers (transient systemd user
 /// units) swallow stderr, so failures must survive in a file.
-fn log_line(msg: &str) {
+pub(crate) fn log_line(msg: &str) {
     eprintln!("{}", msg);
-    let path = autostart::home().join(".cache/strix-fans.log");
+    // The override is useful for isolated tests and diagnostics; normal
+    // launches always use the invoking user's cache directory.
+    let path = std::env::var_os("STRIXFANS_LOG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| autostart::home().join(".cache/strix-fans.log"));
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            eprintln!("strix-fans: cannot create log directory {}: {}", dir.display(), e);
+            return;
+        }
     }
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let _ = writeln!(f, "[{}] {}", now, msg);
+    let mut f = match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("strix-fans: cannot open log {}: {}", path.display(), e);
+            return;
+        }
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Err(e) = writeln!(f, "[{}] {}", now, msg) {
+        eprintln!("strix-fans: cannot write log {}: {}", path.display(), e);
     }
+}
+
+pub(crate) fn log_error(error: impl std::fmt::Display) {
+    log_line(&format!("ERROR: {}", error));
 }
 
 /// The session runtime dir of the *invoking* user, for wayland socket
@@ -122,7 +140,7 @@ fn valid_rel(rel: &str) -> bool {
 /// `--elevated-write <rel> <content>`: root-only branch, no display needed.
 fn elevated_write(rel: &str, content: &str) -> i32 {
     if !valid_rel(rel) {
-        eprintln!("strix-fans: refusing to write unlisted path '{}'", rel);
+        log_error(format!("refusing to write unlisted path '{}'", rel));
         return 2;
     }
     let root = std::env::var("STRIXFANS_SYSFS")
@@ -131,7 +149,7 @@ fn elevated_write(rel: &str, content: &str) -> i32 {
     match std::fs::write(root.join(rel), content) {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("strix-fans: write {} failed: {}", rel, e);
+            log_error(format!("write {} failed: {}", rel, e));
             1
         }
     }

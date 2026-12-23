@@ -31,6 +31,23 @@ pub struct Snapshot {
 
 type Pending = HashMap<(usize, &'static str), (Vec<i32>, Instant)>;
 
+fn logged_error(message: String) -> SysfsError {
+    crate::log_error(&message);
+    SysfsError(message)
+}
+
+/// Parse a sysfs integer, logging (instead of silently swallowing) any
+/// parse failure and falling back to 0 so the UI keeps polling.
+fn parse_int(value: &str, what: &str) -> i32 {
+    match value.parse() {
+        Ok(v) => v,
+        Err(e) => {
+            crate::log_error(format!("parsing {}: '{}' ({})", what, value, e));
+            0
+        }
+    }
+}
+
 pub struct Backend {
     root: PathBuf,
     pending: Pending,
@@ -51,7 +68,13 @@ impl Backend {
             helper: if fake {
                 None
             } else {
-                std::env::current_exe().ok()
+                match std::env::current_exe() {
+                    Ok(exe) => Some(exe),
+                    Err(e) => {
+                        crate::log_error(format!("locating elevated helper: {}", e));
+                        None
+                    }
+                }
             },
         }
     }
@@ -73,9 +96,10 @@ impl Backend {
     }
 
     fn read(&self, parts: &[&str]) -> Result<String, SysfsError> {
-        fs::read_to_string(self.path(parts)).map(|s| s.trim().to_string()).map_err(|e| {
-            SysfsError(format!("reading {}: {}", self.path(parts).display(), e))
-        })
+        let path = self.path(parts);
+        fs::read_to_string(&path)
+            .map(|s| s.trim().to_string())
+            .map_err(|e| logged_error(format!("reading {}: {}", path.display(), e)))
     }
 
     /// Write one whitelisted sysfs file, directly or via the elevated
@@ -83,7 +107,7 @@ impl Backend {
     fn write_sys(&self, rel: &str, content: &str) -> Result<(), SysfsError> {
         match &self.helper {
             None => fs::write(self.root.join(rel), content)
-                .map_err(|e| SysfsError(format!("writing {}: {}", rel, e))),
+                .map_err(|e| logged_error(format!("writing {}: {}", rel, e))),
             Some(exe) => {
                 let out = Command::new("pkexec")
                     .arg(exe)
@@ -95,13 +119,9 @@ impl Backend {
                     Ok(o) if o.status.success() => Ok(()),
                     Ok(o) => {
                         let err = String::from_utf8_lossy(&o.stderr);
-                        Err(SysfsError(format!(
-                            "write {} failed: {}",
-                            rel,
-                            err.trim()
-                        )))
+                        Err(logged_error(format!("write {} failed: {}", rel, err.trim())))
                     }
-                    Err(e) => Err(SysfsError(format!("pkexec: {}", e))),
+                    Err(e) => Err(logged_error(format!("pkexec: {}", e))),
                 }
             }
         }
@@ -115,41 +135,49 @@ impl Backend {
         ];
         for (i, st) in fans.iter_mut().enumerate() {
             let fan = format!("fan{}", i + 1);
-            st.rpm = self.read(&[&fan, "rpm"])?.parse().unwrap_or(0);
+            let rpm = self.read(&[&fan, "rpm"])?;
+            st.rpm = parse_int(&rpm, &format!("{}/rpm", fan));
             st.mode = self.read(&[&fan, "mode"])?;
-            st.level = self.read(&[&fan, "level"])?.parse().unwrap_or(0);
+            let level = self.read(&[&fan, "level"])?;
+            st.level = parse_int(&level, &format!("{}/level", fan));
         }
+        let temp = self.read(&["temp1", "temp"])?;
+        let tmin = self.read(&["temp1", "min"])?;
+        let tmax = self.read(&["temp1", "max"])?;
         Ok(Snapshot {
             fans,
-            temp: self.read(&["temp1", "temp"])?.parse().unwrap_or(0),
-            temp_min: self.read(&["temp1", "min"])?.parse().unwrap_or(0),
-            temp_max: self.read(&["temp1", "max"])?.parse().unwrap_or(0),
+            temp: parse_int(&temp, "temp1/temp"),
+            temp_min: parse_int(&tmin, "temp1/min"),
+            temp_max: parse_int(&tmax, "temp1/max"),
             power: self.read(&["apu", "power_mode"])?,
         })
     }
 
     pub fn read_curve(&self, fan: usize, which: &str) -> Result<Vec<i32>, SysfsError> {
         let fan = format!("fan{}", fan + 1);
-        parse_curve(&self.read(&[&fan, &format!("{}_curve", which)])?)
+        let what = format!("{}_curve", which);
+        let text = self.read(&[&fan, &what])?;
+        parse_curve(&text)
+            .map_err(|e| logged_error(format!("parsing {}/{}: {}", fan, what, e)))
     }
 
     pub fn set_mode(&self, fan: usize, mode: &str) -> Result<(), SysfsError> {
         if !MODES.contains(&mode) {
-            return Err(SysfsError(format!("bad fan mode '{}'", mode)));
+            return Err(logged_error(format!("bad fan mode '{}'", mode)));
         }
         self.write_sys(&format!("fan{}/mode", fan + 1), mode)
     }
 
     pub fn set_level(&self, fan: usize, level: i32) -> Result<(), SysfsError> {
         if !(0..=5).contains(&level) {
-            return Err(SysfsError(format!("bad level {}", level)));
+            return Err(logged_error(format!("bad level {}", level)));
         }
         self.write_sys(&format!("fan{}/level", fan + 1), &level.to_string())
     }
 
     pub fn set_power_mode(&self, mode: &str) -> Result<(), SysfsError> {
         if !POWER_MODES.contains(&mode) {
-            return Err(SysfsError(format!("bad power mode '{}'", mode)));
+            return Err(logged_error(format!("bad power mode '{}'", mode)));
         }
         self.write_sys("apu/power_mode", mode)
     }
