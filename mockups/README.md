@@ -48,3 +48,18 @@ chromium-browser --headless=new --no-sandbox --disable-gpu --hide-scrollbars \
 Light: bg `#f3f4f6`, panel `#fff`, border `#e5e7eb`, accent `#5457d6`.
 Dark: bg `#0d0f13`, panel `#15181e`, border `#262b35`, accent `#8b8ef8`.
 Rounded 9–16 px radii, 1 px borders, subtle shadows, system UI font.
+## Benchmark view (planned)
+
+`benchmark.html` (`?theme=light|dark&state=idle|running`) — a CPU heat-soak
+benchmark: load every core with a deterministic kernel for a chosen
+duration (30/60/120 s) while recording CPU temperature at 1 Hz.
+
+- Reachable via a **Benchmark** tab button in the top bar (next to Fans)
+- Controls: duration segment + Start / Stop
+- Live graph: temperature (°C) vs elapsed seconds, accent line with the
+  current sample as a dot; "recording" indicator while running
+- Stats row: Current / Max / Average / Elapsed
+- Idle state shows an empty graph card with a hint; results stay in the
+  session (no persistence planned yet)
+
+Renders: `benchmark-idle-{light,dark}.png`, `benchmark-running-{light,dark}.png`.
