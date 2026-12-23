@@ -5,7 +5,8 @@ mod curve;
 mod profile;
 mod theme;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Append to a user-readable log; desktop launchers (transient systemd user
 /// units) swallow stderr, so failures must survive in a file.
@@ -137,16 +138,21 @@ fn valid_rel(rel: &str) -> bool {
     }
 }
 
+/// Validate + perform one sysfs write. Shared by the one-shot elevated
+/// write and the resident writer daemon.
+fn handle_write(root: &Path, rel: &str, content: &str) -> Result<(), String> {
+    if !valid_rel(rel) {
+        return Err(format!("refusing unlisted path '{}'", rel));
+    }
+    std::fs::write(root.join(rel), content).map_err(|e| e.to_string())
+}
+
 /// `--elevated-write <rel> <content>`: root-only branch, no display needed.
 fn elevated_write(rel: &str, content: &str) -> i32 {
-    if !valid_rel(rel) {
-        log_error(format!("refusing to write unlisted path '{}'", rel));
-        return 2;
-    }
     let root = std::env::var("STRIXFANS_SYSFS")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/sys/class/ec_su_axb35"));
-    match std::fs::write(root.join(rel), content) {
+    match handle_write(&root, rel, content) {
         Ok(()) => 0,
         Err(e) => {
             log_error(format!("write {} failed: {}", rel, e));
@@ -155,12 +161,160 @@ fn elevated_write(rel: &str, content: &str) -> i32 {
     }
 }
 
+// ---------------------------------------------------------------- writer
+//
+// The GUI authenticates once through pkexec and spawns `--writer`: a root
+// daemon holding a 0600 socket in the user's runtime dir. Every later
+// sysfs write travels over that socket, so polkit prompts once per app
+// launch instead of once per setting change. The daemon exits when the GUI
+// process dies.
+
+pub(crate) fn writer_socket() -> PathBuf {
+    let uid = unsafe { libc::getuid() };
+    runtime_dir().join(format!("strix-fans-writer-{}.sock", uid))
+}
+
+pub(crate) fn writer_connect() -> Option<std::os::unix::net::UnixStream> {
+    std::os::unix::net::UnixStream::connect(writer_socket()).ok()
+}
+
+/// Spawn the root writer via pkexec, at most once per 15 s so a cancelled
+/// prompt does not turn into a prompt storm.
+static LAST_SPAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn writer_spawn(exe: &Path) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last = LAST_SPAWN.load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(last) < 15 {
+        return;
+    }
+    LAST_SPAWN.store(now, std::sync::atomic::Ordering::Relaxed);
+    let uid = unsafe { libc::getuid() };
+    let _ = Command::new("pkexec")
+        .arg(exe)
+        .arg("--writer")
+        .arg(writer_socket())
+        .arg(std::process::id().to_string())
+        .arg(uid.to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// Send one `W\t<rel>\t<content>` command and read the `OK`/`ERR` reply.
+pub(crate) fn writer_send(
+    s: &mut std::os::unix::net::UnixStream,
+    rel: &str,
+    content: &str,
+) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    writeln!(s, "W\t{}\t{}", rel, content)?;
+    s.flush()?;
+    let mut line = String::new();
+    BufReader::new(s.try_clone()?).read_line(&mut line)?;
+    if line.starts_with("OK") {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            line.trim().to_string(),
+        ))
+    }
+}
+
+fn peer_uid(s: &std::os::unix::net::UnixStream) -> Option<u32> {
+    use std::os::unix::io::AsRawFd;
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut libc::ucred as *mut _,
+            &mut len,
+        )
+    };
+    if rc == 0 {
+        Some(cred.uid)
+    } else {
+        None
+    }
+}
+
+/// Root daemon body: serve writes until the GUI process exits.
+fn run_writer(sock: &str, gui_pid: i32, uid: u32) -> i32 {
+    use std::io::{BufRead, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    let path = Path::new(sock);
+    let _ = std::fs::remove_file(path);
+    let listener = match UnixListener::bind(path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("strix-fans: writer bind {}: {}", sock, e);
+            return 1;
+        }
+    };
+    let _ = std::os::unix::fs::chown(path, Some(uid), None);
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    let _ = listener.set_nonblocking(true);
+    let sysfs = std::env::var("STRIXFANS_SYSFS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/sys/class/ec_su_axb35"));
+    loop {
+        if unsafe { libc::kill(gui_pid, 0) } != 0 {
+            break;
+        }
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                if peer_uid(&stream) != Some(uid) {
+                    continue;
+                }
+                let mut line = String::new();
+                match std::io::BufReader::new(stream.try_clone().unwrap()).read_line(&mut line) {
+                    Ok(0) | Err(_) => continue,
+                    Ok(_) => {}
+                }
+                let parts: Vec<&str> = line.trim_end().split('\t').collect();
+                let reply = if parts.len() == 3 && parts[0] == "W" {
+                    match handle_write(&sysfs, parts[1], parts[2]) {
+                        Ok(()) => "OK\n",
+                        Err(e) => {
+                            log_error(format!("writer {}: {}", parts[1], e));
+                            "ERR\n"
+                        }
+                    }
+                } else {
+                    "ERR\n"
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = std::fs::remove_file(path);
+    0
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("--elevated-write") {
         let rel = args.get(2).cloned().unwrap_or_default();
         let content = args.get(3).cloned().unwrap_or_default();
         std::process::exit(elevated_write(&rel, &content));
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("--writer") {
+        let sock = args.get(2).cloned().unwrap_or_default();
+        let pid = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let uid = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+        std::process::exit(run_writer(&sock, pid, uid));
     }
 
     ensure_display_env();
@@ -188,5 +342,35 @@ fn main() {
     ) {
         log_line(&format!("Strix Fans failed to start: {}", e));
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whitelist_accepts_only_fan_and_power_files() {
+        assert!(valid_rel("fan1/mode"));
+        assert!(valid_rel("fan3/level"));
+        assert!(valid_rel("fan2/rampup_curve"));
+        assert!(valid_rel("fan2/rampdown_curve"));
+        assert!(valid_rel("apu/power_mode"));
+        assert!(!valid_rel("fan4/mode"));
+        assert!(!valid_rel("fan1/rpm"));
+        assert!(!valid_rel("apu/power"));
+        assert!(!valid_rel("../etc/passwd"));
+        assert!(!valid_rel(""));
+    }
+
+    #[test]
+    fn handle_write_writes_and_rejects() {
+        let dir = std::env::temp_dir().join(format!("sf-writer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("fan1")).unwrap();
+        assert!(handle_write(&dir, "fan1/mode", "fixed").is_ok());
+        assert_eq!(std::fs::read_to_string(dir.join("fan1/mode")).unwrap(), "fixed");
+        assert!(handle_write(&dir, "fan1/rpm", "1").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::autostart;
@@ -133,19 +132,26 @@ impl Backend {
             None => fs::write(self.root.join(rel), content)
                 .map_err(|e| logged_error(format!("writing {}: {}", rel, e))),
             Some(exe) => {
-                let out = Command::new("pkexec")
-                    .arg(exe)
-                    .arg("--elevated-write")
-                    .arg(rel)
-                    .arg(content)
-                    .output();
-                match out {
-                    Ok(o) if o.status.success() => Ok(()),
-                    Ok(o) => {
-                        let err = String::from_utf8_lossy(&o.stderr);
-                        Err(logged_error(format!("write {} failed: {}", rel, err.trim())))
+                // Reuse the resident root writer when it is up; otherwise
+                // authenticate once via pkexec and wait for the socket.
+                let mut s = crate::writer_connect();
+                if s.is_none() {
+                    crate::writer_spawn(exe);
+                    for _ in 0..300 {
+                        std::thread::sleep(Duration::from_millis(100));
+                        if let Some(c) = crate::writer_connect() {
+                            s = Some(c);
+                            break;
+                        }
                     }
-                    Err(e) => Err(logged_error(format!("pkexec: {}", e))),
+                }
+                match s {
+                    None => Err(logged_error(format!(
+                        "write {}: root writer not running (elevation cancelled?)",
+                        rel
+                    ))),
+                    Some(mut s) => crate::writer_send(&mut s, rel, content)
+                        .map_err(|e| logged_error(format!("write {}: {}", rel, e))),
                 }
             }
         }

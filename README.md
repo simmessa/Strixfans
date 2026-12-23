@@ -19,11 +19,14 @@ draggable ramp-up/ramp-down curve editor, fixed/auto views).
   (`~/.config/strix-fans/<name>.json`)
 - **Launch at login** — toggle writes `~/.config/autostart/strix-fans.desktop`
 - **Themes** — light/dark, matching the mockup design tokens
-- **Root, minimally** — the GUI runs entirely in your user session; only
-  sysfs *writes* go through a whitelisted `pkexec` helper
-  (`strix-fans --elevated-write <file> <value>`), so polkit prompts once
-  (auth cached ~5 min) instead of relocating the whole window into a root
-  session. Curve writes are debounced ~0.4 s like the upstream GUI
+- **Root, minimally** — the GUI runs entirely in your user session. The
+  first setting change authenticates once via `pkexec` and spawns a small
+  root writer daemon holding a 0600 socket in your runtime dir; every later
+  write travels over that socket, so you are prompted **once per app
+  launch**, not once per setting. The daemon only writes whitelisted files
+  (`fanN/{mode,level,rampup_curve,rampdown_curve}`, `apu/power_mode`) and
+  exits when the GUI exits. Curve writes are debounced ~0.4 s like the
+  upstream GUI
 
 ## Build
 
