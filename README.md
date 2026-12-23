@@ -56,6 +56,17 @@ it with `--appimage-extract` and use `squashfs-root/AppRun`. The in-app
 **at login** toggle points the autostart entry at the AppImage when run from
 one.
 
+## Benchmark
+
+The **Benchmark** tab runs a heat-soak test: one deterministic worker per
+logical core (fixed integer/float kernel, so runs are reproducible) keeps
+the CPU at 100% load for 30/60/120 s while a sampler records the CPU
+temperature at 1 Hz. The view shows the live temperature graph plus
+Current/Max/Average/Elapsed stats, and **Save image** exports the graph as
+a PNG (written by a built-in dependency-free encoder) to
+`~/.config/strix-fans/benchmarks/strix-fans-benchmark-<timestamp>.png`.
+The load only reads sysfs, so no elevation is involved.
+
 ## Logging
 
 Every error — sysfs reads/writes, pkexec failures, profile/autostart IO,

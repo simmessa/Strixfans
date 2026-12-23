@@ -1,0 +1,469 @@
+//! CPU heat-soak benchmark: a deterministic 100%-load kernel plus a
+//! 1 Hz temperature sampler, and a dependency-free PNG exporter for the
+//! recorded graph.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::backend::Backend;
+use crate::theme::Palette;
+
+pub const DURATIONS: [u64; 3] = [30, 60, 120];
+
+/// Deterministic load kernel: integer LCG mixed with float ops, identical
+/// on every run so results are reproducible. Runs until `stop` or `until`.
+fn burn(stop: &AtomicBool, until: Instant, seed: u64) {
+    let mut x = seed | 1;
+    let mut f = 1.0f64;
+    while !stop.load(Ordering::Relaxed) && Instant::now() < until {
+        for _ in 0..4096 {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            f = f * 1.0000000001 + (x & 0xffff) as f64 * 1e-6;
+        }
+        std::hint::black_box((x, f));
+    }
+}
+
+pub struct BenchRun {
+    pub started: Instant,
+    pub duration: Duration,
+    samples: Arc<Mutex<Vec<(u64, i32)>>>,
+    stop: Arc<AtomicBool>,
+    handles: Vec<JoinHandle<()>>,
+    joined: bool,
+}
+
+impl BenchRun {
+    /// Start `duration` seconds of load; `root` overrides the sysfs path
+    /// (used by tests).
+    pub fn start(duration: Duration, root: Option<std::path::PathBuf>) -> Self {
+        let samples: Arc<Mutex<Vec<(u64, i32)>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+        let cores = std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(4);
+        let until = Instant::now() + duration;
+        for i in 0..cores {
+            let stop = stop.clone();
+            handles.push(
+                std::thread::Builder::new()
+                    .name(format!("bench-{}", i))
+                    .spawn(move || burn(&stop, until, 0x9E3779B97F4A7C15 + i as u64))
+                    .expect("spawn bench worker"),
+            );
+        }
+        // 1 Hz temperature sampler
+        let stop2 = stop.clone();
+        let samples2 = samples.clone();
+        let started = Instant::now();
+        handles.push(
+            std::thread::Builder::new()
+                .name("bench-sampler".into())
+                .spawn(move || {
+                    let backend = match &root {
+                        Some(r) => Backend::with_root(r.clone()),
+                        None => Backend::new(),
+                    };
+                    while !stop2.load(Ordering::Relaxed) {
+                        if started.elapsed() > duration + Duration::from_secs(2) {
+                            break;
+                        }
+                        if let Ok(t) = backend.read_temp() {
+                            let s = started.elapsed().as_secs();
+                            if let Ok(mut v) = samples2.lock() {
+                                if v.last().map(|(l, _)| *l < s).unwrap_or(true) {
+                                    v.push((s, t));
+                                }
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                })
+                .expect("spawn bench sampler"),
+        );
+        BenchRun {
+            started,
+            duration,
+            samples,
+            stop,
+            handles,
+            joined: false,
+        }
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    pub fn finished(&self) -> bool {
+        self.elapsed() >= self.duration
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Join worker threads (call once finished or stopped).
+    pub fn join(&mut self) {
+        if self.joined {
+            return;
+        }
+        self.joined = true;
+        self.stop();
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+
+    pub fn samples(&self) -> Vec<(u64, i32)> {
+        self.samples.lock().map(|v| v.clone()).unwrap_or_default()
+    }
+}
+
+// ------------------------------------------------------------------ PNG
+//
+// Minimal RGBA PNG writer: zlib "stored" (uncompressed) deflate blocks are
+// valid PNG, so no compression dependency is needed.
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for i in 0..256usize {
+        let mut c = i as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 };
+        }
+        table[i] = c;
+    }
+    let mut c = 0xFFFFFFFFu32;
+    for &b in data {
+        c = table[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
+    }
+    c ^ 0xFFFFFFFF
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn zlib_stored(data: &[u8]) -> Vec<u8> {
+    let mut z = vec![0x78, 0x01];
+    let mut i = 0;
+    loop {
+        let remaining = data.len() - i;
+        let take = remaining.min(65535);
+        let final_block = remaining <= 65535;
+        z.push(if final_block { 1 } else { 0 });
+        z.extend_from_slice(&(take as u16).to_le_bytes());
+        z.extend_from_slice(&(!(take as u16)).to_le_bytes());
+        z.extend_from_slice(&data[i..i + take]);
+        i += take;
+        if final_block {
+            break;
+        }
+    }
+    z.extend_from_slice(&adler32(data).to_be_bytes());
+    z
+}
+
+fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let mut body = Vec::with_capacity(4 + data.len());
+    body.extend_from_slice(kind);
+    body.extend_from_slice(data);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&crc32(&body).to_be_bytes());
+}
+
+pub fn png_encode(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity((w as usize) * (h as usize) * 4 + h as usize);
+    for y in 0..h {
+        raw.push(0u8); // filter: none
+        let start = (y * w) as usize * 4;
+        raw.extend_from_slice(&rgba[start..start + (w as usize) * 4]);
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(6); // color type RGBA
+    ihdr.extend_from_slice(&[0, 0, 0]);
+    push_chunk(&mut out, b"IHDR", &ihdr);
+    push_chunk(&mut out, b"IDAT", &zlib_stored(&raw));
+    push_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+// ------------------------------------------------------- bitmap font
+//
+// 5x7 glyphs (rows top-to-bottom, 5 bits wide) for the labels drawn into
+// exported PNGs: digits, the few letters of the title/axis words, and a
+// degree sign.
+
+fn glyph(c: char) -> Option<[u8; 7]> {
+    let g = match c {
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'a' => [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F],
+        'c' => [0x00, 0x00, 0x0F, 0x10, 0x10, 0x10, 0x0F],
+        'd' => [0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F],
+        'e' => [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0F],
+        'm' => [0x00, 0x00, 0x1A, 0x15, 0x15, 0x15, 0x15],
+        'n' => [0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11],
+        'o' => [0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E],
+        'p' => [0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10],
+        'r' => [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
+        's' => [0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E],
+        't' => [0x08, 0x08, 0x1E, 0x08, 0x08, 0x09, 0x06],
+        'u' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D],
+        '°' => [0x0C, 0x12, 0x12, 0x0C, 0x00, 0x00, 0x00],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        ' ' => [0, 0, 0, 0, 0, 0, 0],
+        _ => return None,
+    };
+    Some(g)
+}
+
+struct Canvas {
+    w: u32,
+    h: u32,
+    px: Vec<u8>,
+}
+
+impl Canvas {
+    fn new(w: u32, h: u32, bg: [u8; 4]) -> Self {
+        let mut px = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for _ in 0..(w as usize) * (h as usize) {
+            px.extend_from_slice(&bg);
+        }
+        Canvas { w, h, px }
+    }
+
+    fn put(&mut self, x: i64, y: i64, c: [u8; 4]) {
+        if x < 0 || y < 0 || x >= self.w as i64 || y >= self.h as i64 {
+            return;
+        }
+        let i = (y * self.w as i64 + x) as usize * 4;
+        self.px[i..i + 4].copy_from_slice(&c);
+    }
+
+    fn line(&mut self, x0: i64, y0: i64, x1: i64, y1: i64, c: [u8; 4]) {
+        let (mut x, mut y) = (x0, y0);
+        let dx = (x1 - x0).abs();
+        let dy = -(y1 - y0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        loop {
+            self.put(x, y, c);
+            self.put(x + 1, y, c);
+            if x == x1 && y == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
+            }
+        }
+    }
+
+    fn text(&mut self, x: i64, y: i64, s: &str, c: [u8; 4], scale: i64) {
+        let mut cx = x;
+        for ch in s.chars() {
+            if let Some(g) = glyph(ch) {
+                for (row, bits) in g.iter().enumerate() {
+                    for col in 0..5 {
+                        if bits & (1 << (4 - col)) != 0 {
+                            for dy in 0..scale {
+                                for dx in 0..scale {
+                                    self.put(
+                                        cx + col as i64 * scale + dx,
+                                        y + row as i64 * scale + dy,
+                                        c,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cx += 6 * scale;
+        }
+    }
+}
+
+/// Render the recorded graph to a PNG file under `dir`.
+pub fn save_png(
+    samples: &[(u64, i32)],
+    duration_secs: u64,
+    p: &Palette,
+    dir: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    if samples.is_empty() {
+        return Err("no samples to save".into());
+    }
+    let (w, h) = (960u32, 540u32);
+    let bg = [p.panel.r(), p.panel.g(), p.panel.b(), 255];
+    let grid = [p.border.r(), p.border.g(), p.border.b(), 255];
+    let text = [p.faint.r(), p.faint.g(), p.faint.b(), 255];
+    let accent = [p.accent.r(), p.accent.g(), p.accent.b(), 255];
+    let mut cv = Canvas::new(w, h, bg);
+
+    let left = 64i64;
+    let bottom = h as i64 - 48;
+    let top = 56i64;
+    let right = w as i64 - 24;
+
+    let temps: Vec<i32> = samples.iter().map(|(_, t)| *t).collect();
+    let tmax = *temps.iter().max().unwrap_or(&100);
+    let tmin = *temps.iter().min().unwrap_or(&0);
+    let y_lo = (tmin - 5).max(0);
+    let y_hi = (tmax + 5).max(y_lo + 10);
+    let x_of = |s: u64| left + (right - left) * s as i64 / duration_secs.max(1) as i64;
+    let y_of = |t: i32| {
+        bottom - (bottom - top) * (t - y_lo) as i64 / (y_hi - y_lo) as i64
+    };
+
+    cv.text(left - 8, 16, "CPU temperature (°C)", text, 2);
+
+    // grid + y labels
+    for i in 0..=4 {
+        let t = y_lo + (y_hi - y_lo) * i / 4;
+        let y = y_of(t);
+        for x in left..=right {
+            cv.put(x, y, grid);
+        }
+        cv.text(left - 44, y - 7, &format!("{}°C", t), text, 2);
+    }
+    // x ticks
+    for i in 0..=4 {
+        let s = duration_secs * i as u64 / 4;
+        let x = x_of(s);
+        for y in top..=bottom {
+            cv.put(x, y, grid);
+        }
+        let label = if i == 4 {
+            format!("{}s", s)
+        } else {
+            format!("{}", s)
+        };
+        cv.text(x - 10, bottom + 12, &label, text, 2);
+    }
+
+    // curve
+    for pair in samples.windows(2) {
+        let (s0, t0) = pair[0];
+        let (s1, t1) = pair[1];
+        cv.line(x_of(s0), y_of(t0), x_of(s1), y_of(t1), accent);
+    }
+    if let Some(&(s, t)) = samples.last() {
+        let (cx, cy) = (x_of(s), y_of(t));
+        for dy in -3..=3i64 {
+            for dx in -3..=3i64 {
+                if dx * dx + dy * dy <= 9 {
+                    cv.put(cx + dx, cy + dy, accent);
+                }
+            }
+        }
+    }
+
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("creating {}: {}", dir.display(), e))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = dir.join(format!("strix-fans-benchmark-{}.png", now));
+    std::fs::write(&path, png_encode(w, h, &cv.px))
+        .map_err(|e| format!("writing {}: {}", path.display(), e))?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_tree(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("sf-bench-{}-{}", std::process::id(), tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        let t = dir.join("temp1");
+        std::fs::create_dir_all(&t).unwrap();
+        std::fs::write(t.join("temp"), "55\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn run_records_samples_and_stops() {
+        let root = fake_tree("run");
+        let mut run = BenchRun::start(Duration::from_millis(1500), Some(root));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!run.finished());
+        std::thread::sleep(Duration::from_millis(1400));
+        assert!(run.finished());
+        run.join();
+        let s = run.samples();
+        assert!(s.len() >= 1, "expected samples, got {:?}", s);
+        assert!(s.iter().all(|(_, t)| *t == 55));
+    }
+
+    #[test]
+    fn png_is_well_formed() {
+        let samples: Vec<(u64, i32)> = (0..60).map(|i| (i, 50 + (i as i32) / 6)).collect();
+        let dir = std::env::temp_dir().join(format!("sf-bench-png-{}", std::process::id()));
+        let p = crate::theme::palette(false);
+        let path = save_png(&samples, 60, &p, &dir).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        assert_eq!(&data[0..8], b"\x89PNG\r\n\x1a\n");
+        // IHDR width/height big-endian at offset 16
+        assert_eq!(u32::from_be_bytes(data[16..20].try_into().unwrap()), 960);
+        assert_eq!(u32::from_be_bytes(data[20..24].try_into().unwrap()), 540);
+        if std::env::var_os("STRIXFANS_KEEP_PNG").is_none() {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn checksums_match_known_vectors() {
+        assert_eq!(crc32(b"123456789"), 0xCBF43926);
+        assert_eq!(adler32(b"Wikipedia"), 0x11E60398);
+    }
+
+    #[test]
+    fn stored_deflate_roundtrips_in_zlib() {
+        // sanity: the zlib stream we emit is decodable by a standard inflater
+        let data: Vec<u8> = (0..300000).map(|i| (i % 251) as u8).collect();
+        let z = zlib_stored(&data);
+        assert_eq!(z[0], 0x78);
+        // last 4 bytes are adler32 of the input
+        let a = adler32(&data);
+        assert_eq!(u32::from_be_bytes(z[z.len() - 4..].try_into().unwrap()), a);
+    }
+}

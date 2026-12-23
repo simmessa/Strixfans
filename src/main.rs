@@ -1,6 +1,7 @@
 mod app;
 mod autostart;
 mod backend;
+mod bench;
 mod curve;
 mod profile;
 mod theme;

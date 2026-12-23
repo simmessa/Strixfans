@@ -183,6 +183,12 @@ impl Backend {
         })
     }
 
+    /// Current CPU temperature in °C (used by the benchmark sampler).
+    pub fn read_temp(&self) -> Result<i32, SysfsError> {
+        let s = self.read(&["temp1", "temp"])?;
+        Ok(parse_int(&s, "temp1/temp"))
+    }
+
     pub fn read_curve(&self, fan: usize, which: &str) -> Result<Vec<i32>, SysfsError> {
         let fan = format!("fan{}", fan + 1);
         let what = format!("{}_curve", which);
