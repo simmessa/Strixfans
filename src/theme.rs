@@ -1,4 +1,68 @@
-//! Light/dark palettes matching the approved mockups.
+//! Light/dark palettes matching the approved mockups, plus detection of
+//! the desktop's preferred color scheme.
+
+/// The XDG desktop portal's `color-scheme` value (1 = dark, 2 = light),
+/// queried via busctl so no D-Bus client dependency is needed.
+fn portal_color_scheme() -> Option<u32> {
+    let out = std::process::Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Settings",
+            "Read",
+            "ss",
+            "org.freedesktop.appearance",
+            "color-scheme",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_portal_output(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// busctl prints the returned uint32 as a bare `u <n>` token.
+fn parse_portal_output(text: &str) -> Option<u32> {
+    let mut it = text.split_whitespace();
+    while let Some(tok) = it.next() {
+        if tok == "u" {
+            if let Some(v) = it.next().and_then(|v| v.parse().ok()) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// The desktop's preferred color scheme, if detectable: XDG portal first
+/// (GNOME/KDE on X11 and Wayland), then GNOME's gsettings.
+pub fn system_dark() -> Option<bool> {
+    if let Some(v) = portal_color_scheme() {
+        return match v {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        };
+    }
+    if let Ok(out) = std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            if s.contains("prefer-dark") {
+                return Some(true);
+            }
+            if s.contains("prefer-light") {
+                return Some(false);
+            }
+        }
+    }
+    None
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
@@ -44,6 +108,18 @@ pub fn palette(dark: bool) -> Palette {
             amber: egui::Color32::from_rgb(0xb9, 0x7a, 0x1e),
             on_accent: egui::Color32::WHITE,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_busctl_uint() {
+        assert_eq!(parse_portal_output("u 1\n"), Some(1));
+        assert_eq!(parse_portal_output("s something\nu 2\n"), Some(2));
+        assert_eq!(parse_portal_output("garbage"), None);
     }
 }
 

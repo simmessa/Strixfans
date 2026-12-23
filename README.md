@@ -18,7 +18,10 @@ draggable ramp-up/ramp-down curve editor, fixed/auto views).
 - **Profiles** — save/load all curves + power mode as JSON
   (`~/.config/strix-fans/<name>.json`)
 - **Launch at login** — toggle writes `~/.config/autostart/strix-fans.desktop`
-- **Themes** — light/dark, matching the mockup design tokens
+- **Themes** — light/dark matching the mockup design tokens, adopted at
+  startup from the desktop's color scheme (XDG portal / GNOME gsettings);
+  `STRIXFANS_DARK`/`STRIXFANS_LIGHT` env vars override, and the top-bar
+  button still toggles manually
 - **Root, minimally** — the GUI runs entirely in your user session. The
   first setting change authenticates once via `pkexec` and spawns a small
   root writer daemon holding a 0600 socket in your runtime dir; every later

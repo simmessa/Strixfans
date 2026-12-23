@@ -61,7 +61,14 @@ fn cap(s: &str) -> String {
 impl MyApp {
     pub fn new() -> Self {
         let home = autostart::home();
-        let dark = std::env::var("STRIXFANS_DARK").is_ok();
+        // env vars win, else follow the desktop's color scheme
+        let dark = if std::env::var_os("STRIXFANS_DARK").is_some() {
+            true
+        } else if std::env::var_os("STRIXFANS_LIGHT").is_some() {
+            false
+        } else {
+            theme::system_dark().unwrap_or(false)
+        };
         MyApp {
             backend: Backend::new(),
             dark,
