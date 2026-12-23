@@ -58,6 +58,8 @@ duration (30/60/120 s) while recording CPU temperature at 1 Hz.
 - Controls: duration segment + Start / Stop
 - Live graph: temperature (°C) vs elapsed seconds, accent line with the
   current sample as a dot; "recording" indicator while running
+- **Save image** button exports the graph as a PNG (disabled until a run
+  has data)
 - Stats row: Current / Max / Average / Elapsed
 - Idle state shows an empty graph card with a hint; results stay in the
   session (no persistence planned yet)

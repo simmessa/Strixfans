@@ -50,6 +50,8 @@
   .btn.accent{background:var(--accent);border-color:var(--accent);color:#fff}
   .btn.danger{background:color-mix(in srgb,var(--red) 12%,transparent);border-color:color-mix(in srgb,var(--red) 40%,transparent);color:var(--red)}
   .btn.tab.on{background:var(--accent-soft);border-color:color-mix(in srgb,var(--accent) 35%,transparent);color:var(--accent)}
+  .btn.small{padding:5px 11px;font-size:11px;border-radius:8px}
+  .btn.dis{opacity:.45;cursor:default}
 
   .body{flex:1;display:flex;min-height:0}
   aside{
@@ -99,6 +101,7 @@
     letter-spacing:.06em;text-transform:uppercase;color:var(--faint)}
   .graph .hd .live{margin-left:auto;display:flex;align-items:center;gap:6px;text-transform:none;
     letter-spacing:0;font-size:11px;font-weight:600;color:var(--red)}
+  .graph .hd .btn{margin-left:10px;text-transform:none;letter-spacing:0}
   .graph .hd .live .dot{width:7px;height:7px;border-radius:50%;background:var(--red);
     box-shadow:0 0 0 3px color-mix(in srgb,var(--red) 20%,transparent)}
   .graph .plot{flex:1;padding:6px 12px 4px;min-height:0}
@@ -176,7 +179,8 @@ const idle = `
     <button class="btn accent">Start benchmark</button>
   </div>
   <div class="card graph">
-    <div class="hd">CPU temperature · °C over time</div>
+    <div class="hd">CPU temperature · °C over time
+      <button class="btn small dis" style="margin-left:auto">Save image</button></div>
     <div class="idlemsg">
       <div class="ic">〜</div>
       <div>No run yet. Pick a duration and start — the graph records while the benchmark loads the CPU.</div>
@@ -213,7 +217,8 @@ const running = `
   </div>
   <div class="card graph">
     <div class="hd">CPU temperature · °C over time
-      <span class="live"><span class="dot"></span>recording</span></div>
+      <span class="live"><span class="dot"></span>recording</span>
+      <button class="btn small">Save image</button></div>
     <div class="plot">
       <svg width="100%" height="100%" viewBox="0 0 660 262" preserveAspectRatio="none">
         ${grid(20,250,46,640)}
