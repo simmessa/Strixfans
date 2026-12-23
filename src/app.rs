@@ -680,18 +680,30 @@ impl MyApp {
                         btn = btn.sense(Sense::hover());
                     }
                     if ui.add(btn).clicked() && !samples.is_empty() {
-                        let dir =
-                            autostart::home().join(".config/strix-fans/benchmarks");
-                        match bench::save_png(
-                            &samples,
-                            DURATIONS[self.bench_dur_idx],
-                            p,
-                            &dir,
-                        ) {
-                            Ok(path) => {
-                                self.set_status(format!("saved {}", path.display()), false)
-                            }
-                            Err(e) => self.set_status(e, true),
+                        let name = format!(
+                            "strix-fans-benchmark-{}.png",
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0)
+                        );
+                        match rfd::FileDialog::new()
+                            .set_file_name(name)
+                            .add_filter("PNG image", &["png"])
+                            .save_file()
+                        {
+                            Some(path) => match bench::save_png_to(
+                                &samples,
+                                DURATIONS[self.bench_dur_idx],
+                                p,
+                                &path,
+                            ) {
+                                Ok(()) => {
+                                    self.set_status(format!("saved {}", path.display()), false)
+                                }
+                                Err(e) => self.set_status(e, true),
+                            },
+                            None => self.set_status("save cancelled".to_string(), false),
                         }
                     }
                 });

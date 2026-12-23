@@ -61,11 +61,12 @@ one.
 The **Benchmark** tab runs a heat-soak test: one deterministic worker per
 logical core (fixed integer/float kernel, so runs are reproducible) keeps
 the CPU at 100% load for 30/60/120 s while a sampler records the CPU
-temperature at 1 Hz. The view shows the live temperature graph plus
-Current/Max/Average/Elapsed stats, and **Save image** exports the graph as
-a PNG (written by a built-in dependency-free encoder) to
-`~/.config/strix-fans/benchmarks/strix-fans-benchmark-<timestamp>.png`.
-The load only reads sysfs, so no elevation is involved.
+temperature at 1 Hz. The view shows the live graph — CPU temperature plus the 1-minute
+system load on a second, auto-scaled axis — and Current/Max/Average/Load/
+Elapsed stats. **Save image** opens a file dialog and writes the graph as
+a PNG (built-in dependency-free encoder) with the default name
+`strix-fans-benchmark-<timestamp>.png`. The load only reads sysfs, so no
+elevation is involved.
 
 ## Releases
 
