@@ -524,6 +524,17 @@ impl MyApp {
 
     /// Draggable ramp-up / ramp-down curve editor.
     fn curve_view(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.horizontal(|ui| {
+            let faint = |t: &str| egui::RichText::new(t).size(11.0).color(p.faint);
+            ui.colored_label(p.accent, "—");
+            ui.label(faint("ramp up"));
+            ui.colored_label(p.faint, "- -");
+            ui.label(faint("ramp down"));
+            ui.colored_label(p.accent.linear_multiply(0.6), "▒");
+            ui.label(faint("hysteresis band"));
+            ui.colored_label(p.amber, "|");
+            ui.label(faint("current temp"));
+        });
         let w = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 430.0), Sense::hover());
         let pad = 34.0;
