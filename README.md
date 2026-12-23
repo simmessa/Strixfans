@@ -83,9 +83,12 @@ background).
 ## System tray
 
 The app stays in the system tray (StatusNotifierItem / KSNI, pure Rust —
-no GTK or appindicator library needed). The tray menu offers **Show
-window** and **Close**. On desktops without a tray host the app simply
-runs window-only and the failure is logged.
+no GTK or appindicator library needed). Closing the window hides it to
+the tray; the app only quits via **Exit** in the tray menu (or via the
+window close button when no tray host is available, since then hiding
+would strand the app). The tray menu offers **Show window** and **Exit**.
+On desktops without a tray host the app runs window-only and the failure
+is logged.
 
 ## Logging
 

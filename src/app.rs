@@ -4,6 +4,8 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Color32, Id, Rect, Sense, Stroke, Ui, Vec2};
@@ -53,6 +55,11 @@ pub struct MyApp {
     bench_dur_idx: usize,
     bench: Option<BenchRun>,
     tray_started: bool,
+    /// set by the tray thread once the icon is registered
+    tray_active: Arc<AtomicBool>,
+    /// set by the tray thread when "Show window" is picked
+    show_req: Arc<AtomicBool>,
+    hidden: bool,
 }
 
 fn mode_color(p: &Palette, mode: &str) -> (Color32, Color32) {
@@ -100,6 +107,9 @@ impl MyApp {
             bench_dur_idx: 1,
             bench: None,
             tray_started: false,
+            tray_active: Arc::new(AtomicBool::new(false)),
+            show_req: Arc::new(AtomicBool::new(false)),
+            hidden: false,
         }
     }
 
@@ -210,7 +220,26 @@ impl eframe::App for MyApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.tray_started {
             self.tray_started = true;
-            spawn_tray(ctx.clone());
+            spawn_tray(
+                ctx.clone(),
+                self.tray_active.clone(),
+                self.show_req.clone(),
+            );
+        }
+        // tray "Show window": un-hide and focus
+        if self.show_req.swap(false, Ordering::Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.hidden = false;
+        }
+        // closing the window hides it to the tray; only the tray menu
+        // "Exit" really quits (and only when a tray is available)
+        if ctx.input(|i| i.viewport().close_requested()) && !self.hidden {
+            if self.tray_active.load(Ordering::Relaxed) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.hidden = true;
+            }
         }
         ctx.set_visuals(theme::visuals(self.dark));
         let p = theme::palette(self.dark);
@@ -1057,7 +1086,11 @@ fn dashed(ui: &Ui, a: egui::Pos2, b: egui::Pos2, color: Color32) {
 }
 /// Resident system-tray icon over StatusNotifierItem (KSNI). The menu can
 /// show or close the window. Fails softly when no tray host is present.
-fn spawn_tray(ctx: egui::Context) {
+fn spawn_tray(
+    ctx: egui::Context,
+    tray_active: Arc<AtomicBool>,
+    show_req: Arc<AtomicBool>,
+) {
     std::thread::spawn(move || {
         use tray_icon::menu::{Menu, MenuEvent, MenuItem};
         use tray_icon::{Icon, TrayIconBuilder};
@@ -1071,7 +1104,7 @@ fn spawn_tray(ctx: egui::Context) {
         };
         let menu = Menu::new();
         let show = MenuItem::with_id("show", "Show window", true, None);
-        let close = MenuItem::with_id("close", "Close", true, None);
+        let close = MenuItem::with_id("close", "Exit", true, None);
         if menu.append(&show).is_err() || menu.append(&close).is_err() {
             crate::log_error("tray: could not build menu");
             return;
@@ -1082,7 +1115,10 @@ fn spawn_tray(ctx: egui::Context) {
             .with_menu(Box::new(menu))
             .build()
         {
-            Ok(t) => t,
+            Ok(t) => {
+                tray_active.store(true, Ordering::Relaxed);
+                t
+            }
             Err(e) => {
                 crate::log_error(&format!(
                     "tray unavailable (no StatusNotifierItem host?): {}",
@@ -1096,10 +1132,13 @@ fn spawn_tray(ctx: egui::Context) {
                 let id = ev.id.0.clone();
                 ctx.request_repaint();
                 if id == "close" {
+                    // disarm the hide-on-close interception so Close
+                    // really terminates the process
+                    tray_active.store(false, Ordering::Relaxed);
+                    ctx.request_repaint();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 } else if id == "show" {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    show_req.store(true, Ordering::Relaxed);
                 }
             } else {
                 std::thread::sleep(std::time::Duration::from_millis(100));
