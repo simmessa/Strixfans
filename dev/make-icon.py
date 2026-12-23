@@ -9,9 +9,9 @@ import os
 from PIL import Image, ImageDraw
 
 SIZE = 512
-CX, CY = 256, 296          # fan centre
-R = 190                    # fan rim radius
-HUB = 52                   # hub radius
+CX, CY = 256, 294          # fan centre
+R = 204                    # fan rim radius
+HUB = 56                   # hub radius
 BLADES = 7
 
 ACCENT = (84, 87, 214, 255)     # app indigo
@@ -55,11 +55,11 @@ def main():
 
     # ---- hub
     d.ellipse([CX - HUB, CY - HUB, CX + HUB, CY + HUB], fill=ACCENT)
-    d.ellipse([CX - 18, CY - 18, CX + 18, CY + 18], fill=(255, 255, 255, 255))
+    d.ellipse([CX - 20, CY - 20, CX + 20, CY + 20], fill=(255, 255, 255, 255))
 
     # ---- halo: simple ellipse superimposed on the fan top
-    hrx, hry = 150, 52
-    hy = 76
+    hrx, hry = 165, 56
+    hy = 98
     d.ellipse([CX - hrx, hy - hry, CX + hrx, hy + hry], outline=HALO, width=12)
 
     out = os.path.join(os.path.dirname(__file__), "..", "assets", "icon.png")
