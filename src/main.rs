@@ -8,6 +8,8 @@ mod theme;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Append to a user-readable log; desktop launchers (transient systemd user
 /// units) swallow stderr, so failures must survive in a file.
@@ -330,19 +332,97 @@ fn main() {
         std::process::exit(1);
     }
 
-    let options = eframe::NativeOptions {
+    let exit = Arc::new(AtomicBool::new(false));
+    let show_req = Arc::new(AtomicBool::new(false));
+    let tray_active = Arc::new(AtomicBool::new(false));
+    let ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
+    app::spawn_tray(
+        tray_active.clone(),
+        show_req.clone(),
+        exit.clone(),
+        ctx_slot.clone(),
+    );
+
+    // The GUI runs on its own thread. On Wayland the compositor's close
+    // button destroys the surface without a cancellable event, so the
+    // event loop simply ends; the process then stays resident in the tray
+    // (while a tray host is available) and the tray recreates the window
+    // on "Show window". Only the tray menu "Exit" ends the process.
+    loop {
+        let (slot, ta, sr) = (ctx_slot.clone(), tray_active.clone(), show_req.clone());
+        let handle = std::thread::spawn(move || run_gui(slot, ta, sr));
+        let ok = match handle.join() {
+            Ok(b) => b,
+            Err(_) => {
+                log_line("Strix Fans: GUI thread panicked");
+                false
+            }
+        };
+        if !ok {
+            break;
+        }
+        if exit.load(Ordering::Relaxed) {
+            break;
+        }
+        if !tray_active.load(Ordering::Relaxed) {
+            break;
+        }
+        log_line("Strix Fans: window gone, staying resident in the tray");
+        while !exit.load(Ordering::Relaxed) {
+            if show_req.swap(false, Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if exit.load(Ordering::Relaxed) {
+            break;
+        }
+    }
+}
+
+fn run_gui(
+    ctx_slot: Arc<Mutex<Option<egui::Context>>>,
+    tray_active: Arc<AtomicBool>,
+    show_req: Arc<AtomicBool>,
+) -> bool {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1160.0, 740.0])
             .with_title("Strix Fans"),
         ..Default::default()
     };
-    if let Err(e) = eframe::run_native(
+    // the GUI may run on a worker thread (respawn model), so allow a
+    // non-main event loop on the unix backends
+    options.event_loop_builder = Some(Box::new(|builder| {
+        #[cfg(all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        ))]
+        {
+            winit::platform::x11::EventLoopBuilderExtX11::with_any_thread(builder, true);
+            winit::platform::wayland::EventLoopBuilderExtWayland::with_any_thread(
+                builder, true,
+            );
+        }
+    }));
+    match eframe::run_native(
         "Strix Fans",
         options,
-        Box::new(|_cc| Ok(Box::new(app::MyApp::new()))),
+        Box::new(move |_cc| {
+            Ok(Box::new(app::MyApp::new(
+                ctx_slot.clone(),
+                tray_active.clone(),
+                show_req.clone(),
+            )))
+        }),
     ) {
-        log_line(&format!("Strix Fans failed to start: {}", e));
-        std::process::exit(1);
+        Ok(()) => true,
+        Err(e) => {
+            log_line(&format!("Strix Fans failed to start: {}", e));
+            false
+        }
     }
 }
 

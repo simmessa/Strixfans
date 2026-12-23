@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, Id, Rect, Sense, Stroke, Ui, Vec2};
@@ -54,11 +54,12 @@ pub struct MyApp {
     show_bench: bool,
     bench_dur_idx: usize,
     bench: Option<BenchRun>,
-    tray_started: bool,
     /// set by the tray thread once the icon is registered
     tray_active: Arc<AtomicBool>,
     /// set by the tray thread when "Show window" is picked
     show_req: Arc<AtomicBool>,
+    /// live egui Context handle for the tray thread to wake the GUI
+    ctx_slot: Arc<Mutex<Option<egui::Context>>>,
     hidden: bool,
 }
 
@@ -79,7 +80,11 @@ fn cap(s: &str) -> String {
 }
 
 impl MyApp {
-    pub fn new() -> Self {
+    pub fn new(
+        ctx_slot: Arc<Mutex<Option<egui::Context>>>,
+        tray_active: Arc<AtomicBool>,
+        show_req: Arc<AtomicBool>,
+    ) -> Self {
         let home = autostart::home();
         // env vars win, else follow the desktop's color scheme
         let dark = if std::env::var_os("STRIXFANS_DARK").is_some() {
@@ -106,9 +111,9 @@ impl MyApp {
             show_bench: false,
             bench_dur_idx: 1,
             bench: None,
-            tray_started: false,
-            tray_active: Arc::new(AtomicBool::new(false)),
-            show_req: Arc::new(AtomicBool::new(false)),
+            tray_active,
+            show_req,
+            ctx_slot,
             hidden: false,
         }
     }
@@ -218,13 +223,9 @@ impl MyApp {
 
 impl eframe::App for MyApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.tray_started {
-            self.tray_started = true;
-            spawn_tray(
-                ctx.clone(),
-                self.tray_active.clone(),
-                self.show_req.clone(),
-            );
+        // hand the live context to the tray thread so it can wake the GUI
+        if let Ok(mut slot) = self.ctx_slot.lock() {
+            *slot = Some(ctx.clone());
         }
         // tray "Show window": un-hide and focus
         if self.show_req.swap(false, Ordering::Relaxed) {
@@ -240,6 +241,10 @@ impl eframe::App for MyApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.hidden = true;
             }
+        }
+        // a hidden window paints no frames; poll the tray flags anyway
+        if self.hidden {
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
         ctx.set_visuals(theme::visuals(self.dark));
         let p = theme::palette(self.dark);
@@ -1084,12 +1089,14 @@ fn dashed(ui: &Ui, a: egui::Pos2, b: egui::Pos2, color: Color32) {
         );
     }
 }
-/// Resident system-tray icon over StatusNotifierItem (KSNI). The menu can
-/// show or close the window. Fails softly when no tray host is present.
-fn spawn_tray(
-    ctx: egui::Context,
+/// Resident system-tray icon over StatusNotifierItem (KSNI). Closing the
+/// window keeps the app resident; only the menu's Exit quits. Fails softly
+/// when no tray host is present.
+pub fn spawn_tray(
     tray_active: Arc<AtomicBool>,
     show_req: Arc<AtomicBool>,
+    exit: Arc<AtomicBool>,
+    ctx_slot: Arc<Mutex<Option<egui::Context>>>,
 ) {
     std::thread::spawn(move || {
         use tray_icon::menu::{Menu, MenuEvent, MenuItem};
@@ -1130,15 +1137,21 @@ fn spawn_tray(
         loop {
             if let Ok(ev) = MenuEvent::receiver().try_recv() {
                 let id = ev.id.0.clone();
-                ctx.request_repaint();
                 if id == "close" {
-                    // disarm the hide-on-close interception so Close
-                    // really terminates the process
+                    // disarm the hide-on-close interception so the window
+                    // close really terminates the process
                     tray_active.store(false, Ordering::Relaxed);
-                    ctx.request_repaint();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    exit.store(true, Ordering::Relaxed);
+                    if let Some(ctx) = ctx_slot.lock().ok().and_then(|s| s.clone()) {
+                        ctx.request_repaint();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    break;
                 } else if id == "show" {
                     show_req.store(true, Ordering::Relaxed);
+                    if let Some(ctx) = ctx_slot.lock().ok().and_then(|s| s.clone()) {
+                        ctx.request_repaint();
+                    }
                 }
             } else {
                 std::thread::sleep(std::time::Duration::from_millis(100));
