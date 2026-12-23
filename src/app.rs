@@ -24,6 +24,14 @@ const POWER_DESC: [&str; 4] = [
     "Maximum cooling headroom, louder fans",
 ];
 
+/// Strix Halo sustained power targets per mode (approximate, board-dependent).
+const POWER_WATTS: [&str; 3] = ["55W", "85W", "120W"];
+const POWER_BOOST: [&str; 3] = [
+    "Quiet: sustained ≈55W, fast boost ≈100W",
+    "Balanced: sustained ≈85W, boost ≈120W",
+    "Performance: sustained ≈120W, peak ≈140W",
+];
+
 pub struct MyApp {
     backend: Backend,
     dark: bool,
@@ -342,23 +350,37 @@ impl MyApp {
         ui.label(egui::RichText::new("Power mode").size(12.0).color(p.faint));
         ui.add_space(4.0);
         let cur_power = self.snap.as_ref().map(|s| s.power.clone()).unwrap_or_default();
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             for (i, m) in POWER_MODES.iter().enumerate() {
                 let sel = cur_power == *m;
-                let btn = egui::Button::new(
-                        egui::RichText::new(cap(m))
-                            .size(12.0)
-                            .color(if sel { p.on_accent } else { p.text }),
-                    )
-                    .fill(if sel { p.accent } else { p.panel2 })
-                    .corner_radius(egui::Rounding::same(6));
-                if ui.add(btn).clicked() {
-                    if let Err(e) = self.backend.set_power_mode(m) {
-                        self.set_status(format!("{}", e), true);
+                ui.vertical(|ui| {
+                    let btn = egui::Button::new(
+                            egui::RichText::new(cap(m))
+                                .size(12.0)
+                                .color(if sel { p.on_accent } else { p.text }),
+                        )
+                        .fill(if sel { p.accent } else { p.panel2 })
+                        .corner_radius(egui::Rounding::same(6));
+                    if ui
+                        .add(btn)
+                        .on_hover_text(POWER_BOOST[i])
+                        .clicked()
+                    {
+                        if let Err(e) = self.backend.set_power_mode(m) {
+                            self.set_status(format!("{}", e), true);
+                        }
+                        self.poll();
                     }
-                    self.poll();
+                    // sustained target wattage under each mode
+                    ui.label(
+                        egui::RichText::new(POWER_WATTS[i])
+                            .size(10.0)
+                            .color(if sel { p.accent } else { p.faint }),
+                    );
+                });
+                if i < 2 {
+                    ui.add_space(8.0);
                 }
-                let _ = i;
             }
         });
         let idx = POWER_MODES.iter().position(|m| *m == cur_power).unwrap_or(0);
