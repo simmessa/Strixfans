@@ -282,6 +282,12 @@ impl MyApp {
                     if tab(ui, "Fans", !self.show_bench, p).clicked() {
                         self.show_bench = false;
                     }
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            .size(10.0)
+                            .color(p.faint),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !self.status.is_empty() {
                             ui.label(
@@ -646,6 +652,9 @@ impl MyApp {
                         .size(11.0)
                         .color(p.faint),
                 );
+                ui.add_space(8.0);
+                ui.colored_label(p.accent, egui::RichText::new("temp").size(10.0));
+                ui.colored_label(p.green, egui::RichText::new("cpu %").size(10.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if running {
                         let (rect, _) =
@@ -687,7 +696,7 @@ impl MyApp {
             let (rect, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
             let left = rect.left() + 44.0;
-            let right = rect.right() - 12.0;
+            let right = rect.right() - 40.0;
             let top = rect.top() + 10.0;
             let bottom = rect.bottom() - 24.0;
             let dur = DURATIONS[self.bench_dur_idx].max(1) as f32;
@@ -700,7 +709,7 @@ impl MyApp {
                     p.faint,
                 );
             } else {
-                let temps: Vec<i32> = samples.iter().map(|(_, t)| *t).collect();
+                let temps: Vec<i32> = samples.iter().map(|s| s.1).collect();
                 let tmin = *temps.iter().min().unwrap_or(&0);
                 let tmax = *temps.iter().max().unwrap_or(&100);
                 let y_lo = (tmin - 5).max(0);
@@ -725,6 +734,16 @@ impl MyApp {
                     );
                 }
                 for i in 0..=4 {
+                    let y = top + (bottom - top) * i as f32 / 4.0;
+                    ui.painter().text(
+                        egui::pos2(right + 6.0, y),
+                        egui::Align2::LEFT_CENTER,
+                        format!("{}", 100 - 25 * i),
+                        egui::FontId::proportional(10.0),
+                        p.faint,
+                    );
+                }
+                for i in 0..=4 {
                     let s = dur * i as f32 / 4.0;
                     let x = left + (right - left) * i as f32 / 4.0;
                     ui.painter().line(
@@ -739,6 +758,16 @@ impl MyApp {
                         p.faint,
                     );
                 }
+                let y_cpu = |c: u8| bottom - (bottom - top) * c as f32 / 100.0;
+                for pair in samples.windows(2) {
+                    ui.painter().line(
+                        vec![
+                            egui::pos2(x_of(pair[0].0), y_cpu(pair[0].2)),
+                            egui::pos2(x_of(pair[1].0), y_cpu(pair[1].2)),
+                        ],
+                        Stroke::new(2.0, p.green),
+                    );
+                }
                 for pair in samples.windows(2) {
                     ui.painter().line(
                         vec![
@@ -748,7 +777,7 @@ impl MyApp {
                         Stroke::new(2.0, p.accent),
                     );
                 }
-                if let Some(&(s, t)) = samples.last() {
+                if let Some(&(s, t, _)) = samples.last() {
                     ui.painter()
                         .circle_filled(egui::pos2(x_of(s), y_of(t)), 4.0, p.accent);
                 }
@@ -758,14 +787,20 @@ impl MyApp {
 
         // stats row
         let fmt = |s: u64| format!("{}:{:02}", s / 60, s % 60);
-        let (current, max, avg) = if samples.is_empty() {
-            ("—".to_string(), "—".to_string(), "—".to_string())
+        let (current, max, avg, cpu) = if samples.is_empty() {
+            (
+                "—".to_string(),
+                "—".to_string(),
+                "—".to_string(),
+                "—".to_string(),
+            )
         } else {
-            let temps: Vec<i32> = samples.iter().map(|(_, t)| *t).collect();
+            let temps: Vec<i32> = samples.iter().map(|s| s.1).collect();
             (
                 format!("{} °C", temps[temps.len() - 1]),
                 format!("{} °C", temps.iter().max().unwrap()),
                 format!("{} °C", temps.iter().sum::<i32>() / temps.len() as i32),
+                format!("{} %", samples[samples.len() - 1].2),
             )
         };
         let elapsed = self
@@ -777,6 +812,7 @@ impl MyApp {
             ("CURRENT", current),
             ("MAX", max),
             ("AVERAGE", avg),
+            ("CPU", cpu),
             ("ELAPSED", elapsed),
         ];
         ui.horizontal(|ui| {

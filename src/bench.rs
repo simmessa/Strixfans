@@ -31,17 +31,46 @@ fn burn(stop: &AtomicBool, until: Instant, seed: u64) {
 pub struct BenchRun {
     pub started: Instant,
     pub duration: Duration,
-    samples: Arc<Mutex<Vec<(u64, i32)>>>,
+    samples: Arc<Mutex<Vec<(u64, i32, u8)>>>,
     stop: Arc<AtomicBool>,
     handles: Vec<JoinHandle<()>>,
     joined: bool,
+}
+
+/// Parse the aggregate `cpu` line of /proc/stat into its jiffy counters.
+fn parse_cpu_line(s: &str) -> Option<Vec<u64>> {
+    let line = s.lines().next()?;
+    if !line.starts_with("cpu") {
+        return None;
+    }
+    line.split_whitespace()
+        .skip(1)
+        .map(|x| x.parse::<u64>().ok())
+        .collect()
+}
+
+/// Busy percentage between two /proc/stat samples (idle+iowait are idle).
+fn pct_delta(prev: &[u64], cur: &[u64]) -> u8 {
+    let n = prev.len().min(cur.len()).min(8);
+    let (mut busy, mut total) = (0u64, 0u64);
+    for i in 0..n {
+        let d = cur[i].saturating_sub(prev[i]);
+        total += d;
+        if i != 3 && i != 4 {
+            busy += d;
+        }
+    }
+    if total == 0 {
+        return 0;
+    }
+    (100 * busy / total).min(100) as u8
 }
 
 impl BenchRun {
     /// Start `duration` seconds of load; `root` overrides the sysfs path
     /// (used by tests).
     pub fn start(duration: Duration, root: Option<std::path::PathBuf>) -> Self {
-        let samples: Arc<Mutex<Vec<(u64, i32)>>> = Arc::new(Mutex::new(Vec::new()));
+        let samples: Arc<Mutex<Vec<(u64, i32, u8)>>> = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let mut handles = Vec::new();
         let cores = std::thread::available_parallelism()
@@ -69,15 +98,26 @@ impl BenchRun {
                         Some(r) => Backend::with_root(r.clone()),
                         None => Backend::new(),
                     };
+                    let mut prev = parse_cpu_line(
+                        &std::fs::read_to_string("/proc/stat").unwrap_or_default(),
+                    );
                     while !stop2.load(Ordering::Relaxed) {
                         if started.elapsed() > duration + Duration::from_secs(2) {
                             break;
                         }
                         if let Ok(t) = backend.read_temp() {
                             let s = started.elapsed().as_secs();
+                            let cur = parse_cpu_line(
+                                &std::fs::read_to_string("/proc/stat").unwrap_or_default(),
+                            );
+                            let pct = match (&prev, &cur) {
+                                (Some(p), Some(c)) => pct_delta(p, c),
+                                _ => 0,
+                            };
+                            prev = cur;
                             if let Ok(mut v) = samples2.lock() {
-                                if v.last().map(|(l, _)| *l < s).unwrap_or(true) {
-                                    v.push((s, t));
+                                if v.last().map(|(l, ..)| *l < s).unwrap_or(true) {
+                                    v.push((s, t, pct));
                                 }
                             }
                         }
@@ -120,7 +160,7 @@ impl BenchRun {
         }
     }
 
-    pub fn samples(&self) -> Vec<(u64, i32)> {
+    pub fn samples(&self) -> Vec<(u64, i32, u8)> {
         self.samples.lock().map(|v| v.clone()).unwrap_or_default()
     }
 }
@@ -322,7 +362,7 @@ impl Canvas {
 
 /// Render the recorded graph to a PNG file under `dir`.
 pub fn save_png(
-    samples: &[(u64, i32)],
+    samples: &[(u64, i32, u8)],
     duration_secs: u64,
     p: &Palette,
     dir: &std::path::Path,
@@ -335,14 +375,15 @@ pub fn save_png(
     let grid = [p.border.r(), p.border.g(), p.border.b(), 255];
     let text = [p.faint.r(), p.faint.g(), p.faint.b(), 255];
     let accent = [p.accent.r(), p.accent.g(), p.accent.b(), 255];
+    let green = [p.green.r(), p.green.g(), p.green.b(), 255];
     let mut cv = Canvas::new(w, h, bg);
 
     let left = 64i64;
     let bottom = h as i64 - 48;
     let top = 56i64;
-    let right = w as i64 - 24;
+    let right = w as i64 - 64;
 
-    let temps: Vec<i32> = samples.iter().map(|(_, t)| *t).collect();
+    let temps: Vec<i32> = samples.iter().map(|s| s.1).collect();
     let tmax = *temps.iter().max().unwrap_or(&100);
     let tmin = *temps.iter().min().unwrap_or(&0);
     let y_lo = (tmin - 5).max(0);
@@ -352,7 +393,10 @@ pub fn save_png(
         bottom - (bottom - top) * (t - y_lo) as i64 / (y_hi - y_lo) as i64
     };
 
-    cv.text(left - 8, 16, "CPU temperature (°C)", text, 2);
+    cv.text(left - 8, 16, "CPU temperature vs time", text, 2);
+    // legend, top right
+    cv.text(right - 24, 16, "cpu", green, 2);
+    cv.text(right - 24 - 48 - 24, 16, "temp", accent, 2);
 
     // grid + y labels
     for i in 0..=4 {
@@ -362,6 +406,11 @@ pub fn save_png(
             cv.put(x, y, grid);
         }
         cv.text(left - 44, y - 7, &format!("{}°C", t), text, 2);
+    }
+    // right axis: cpu percent
+    for i in 0..=4 {
+        let y = top + (bottom - top) * i as i64 / 4;
+        cv.text(right + 8, y - 7, &format!("{}", 100 - 25 * i), text, 2);
     }
     // x ticks
     for i in 0..=4 {
@@ -378,13 +427,21 @@ pub fn save_png(
         cv.text(x - 10, bottom + 12, &label, text, 2);
     }
 
-    // curve
+    // curves: cpu (green, 0-100 right axis) under temperature (accent)
+    let y_cpu = |c: u8| bottom - (bottom - top) * c as i64 / 100;
     for pair in samples.windows(2) {
-        let (s0, t0) = pair[0];
-        let (s1, t1) = pair[1];
-        cv.line(x_of(s0), y_of(t0), x_of(s1), y_of(t1), accent);
+        cv.line(
+            x_of(pair[0].0),
+            y_cpu(pair[0].2),
+            x_of(pair[1].0),
+            y_cpu(pair[1].2),
+            green,
+        );
     }
-    if let Some(&(s, t)) = samples.last() {
+    for pair in samples.windows(2) {
+        cv.line(x_of(pair[0].0), y_of(pair[0].1), x_of(pair[1].0), y_of(pair[1].1), accent);
+    }
+    if let Some(&(s, t, _)) = samples.last() {
         let (cx, cy) = (x_of(s), y_of(t));
         for dy in -3..=3i64 {
             for dx in -3..=3i64 {
@@ -431,12 +488,24 @@ mod tests {
         run.join();
         let s = run.samples();
         assert!(s.len() >= 1, "expected samples, got {:?}", s);
-        assert!(s.iter().all(|(_, t)| *t == 55));
+        assert!(s.iter().all(|(_, t, _)| *t == 55));
+    }
+
+    #[test]
+    fn cpu_pct_from_proc_stat_delta() {
+        let a = parse_cpu_line("cpu  100 0 50 800 40 0 0 0 0 0\n").unwrap();
+        let b = parse_cpu_line("cpu  180 0 60 820 50 0 0 0 0 0\n").unwrap();
+        // busy delta 80+10=90 of total delta 120
+        assert_eq!(pct_delta(&a, &b), 75);
+        assert!(parse_cpu_line("not a cpu line").is_none());
     }
 
     #[test]
     fn png_is_well_formed() {
-        let samples: Vec<(u64, i32)> = (0..60).map(|i| (i, 50 + (i as i32) / 6)).collect();
+        let samples: Vec<(u64, i32, u8)> =
+            (0..60u64)
+                .map(|i| (i, 50 + (i as i32) / 6, (90 + (i % 3)) as u8))
+                .collect();
         let dir = std::env::temp_dir().join(format!("sf-bench-png-{}", std::process::id()));
         let p = crate::theme::palette(false);
         let path = save_png(&samples, 60, &p, &dir).unwrap();

@@ -67,6 +67,18 @@ a PNG (written by a built-in dependency-free encoder) to
 `~/.config/strix-fans/benchmarks/strix-fans-benchmark-<timestamp>.png`.
 The load only reads sysfs, so no elevation is involved.
 
+## Releases
+
+Every release bumps `version` in `Cargo.toml` and creates a git tag
+`v<version>`; the running version is shown in the app's top bar:
+
+    ./dev/release.sh 0.3.0
+
+The script refuses a dirty tree, runs the tests, rebuilds the release
+binary and the AppImage, then commits and tags. The icon is regenerated
+with `python3 dev/make-icon.py` (stylized fan with a halo, transparent
+background).
+
 ## Logging
 
 Every error — sysfs reads/writes, pkexec failures, profile/autostart IO,
