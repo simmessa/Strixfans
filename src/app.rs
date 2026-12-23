@@ -54,6 +54,8 @@ pub struct MyApp {
     show_bench: bool,
     bench_dur_idx: usize,
     bench: Option<BenchRun>,
+    /// last power mode pushed to the tray icon
+    last_tray_mode: String,
 }
 
 fn mode_color(p: &Palette, mode: &str) -> (Color32, Color32) {
@@ -100,6 +102,7 @@ impl MyApp {
             show_bench: false,
             bench_dur_idx: 1,
             bench: None,
+            last_tray_mode: String::new(),
         }
     }
 
@@ -214,6 +217,13 @@ impl eframe::App for MyApp {
         if self.last_poll.elapsed() >= POLL {
             self.last_poll = Instant::now();
             self.poll();
+        }
+        // keep the tray fan icon in sync with the active power mode
+        if let Some(mode) = self.snap.as_ref().map(|s| s.power.clone()) {
+            if mode != self.last_tray_mode {
+                self.last_tray_mode = mode.clone();
+                crate::set_tray_mode(&mode);
+            }
         }
         if let Some(r) = &mut self.bench {
             if r.finished() {
@@ -1062,13 +1072,17 @@ pub fn spawn_tray(
     std::thread::spawn(move || {
         use tray_icon::menu::{Menu, MenuEvent, MenuItem};
         use tray_icon::{Icon, TrayIconBuilder};
-        let rgba: &[u8] = include_bytes!("../assets/tray.rgba");
-        let icon = match Icon::from_rgba(rgba.to_vec(), 64, 64) {
-            Ok(i) => i,
-            Err(e) => {
-                crate::log_error(&format!("tray: bad icon: {}", e));
-                return;
-            }
+        // one fan icon per power state: green / yellow / red
+        let quiet: &[u8] = include_bytes!("../assets/tray-quiet.rgba");
+        let balanced: &[u8] = include_bytes!("../assets/tray-balanced.rgba");
+        let performance: &[u8] = include_bytes!("../assets/tray-performance.rgba");
+        let icon_for = |mode: &str| -> Option<Icon> {
+            let rgba = match mode {
+                "quiet" => quiet,
+                "performance" => performance,
+                _ => balanced,
+            };
+            Icon::from_rgba(rgba.to_vec(), 64, 64).ok()
         };
         let menu = Menu::new();
         let show = MenuItem::with_id("show", "Show window", true, None);
@@ -1077,9 +1091,16 @@ pub fn spawn_tray(
             crate::log_error("tray: could not build menu");
             return;
         }
-        let _tray = match TrayIconBuilder::new()
+        let initial = match icon_for(&crate::read_tray_mode()) {
+            Some(i) => i,
+            None => {
+                crate::log_error("tray: bad icon");
+                return;
+            }
+        };
+        let mut tray = match TrayIconBuilder::new()
             .with_tooltip("Strix Fans")
-            .with_icon(icon)
+            .with_icon(initial)
             .with_menu(Box::new(menu))
             .build()
         {
@@ -1095,6 +1116,7 @@ pub fn spawn_tray(
                 return;
             }
         };
+        let mut shown_mode = crate::read_tray_mode();
         loop {
             if let Ok(ev) = MenuEvent::receiver().try_recv() {
                 let id = ev.id.0.clone();
@@ -1105,9 +1127,22 @@ pub fn spawn_tray(
                 } else if id == "show" {
                     show_req.store(true, Ordering::Relaxed);
                 }
-            } else {
-                std::thread::sleep(std::time::Duration::from_millis(100));
             }
+            // the fan icon follows the active power mode
+            let mode = crate::read_tray_mode();
+            if mode != shown_mode {
+                shown_mode = mode.clone();
+                if let Some(ic) = icon_for(&mode) {
+                    let _ = tray.set_icon(Some(ic));
+                }
+            }
+            // a host activation gesture (double click) shows the window
+            if let Ok(ev) = tray_icon::TrayIconEvent::receiver().try_recv() {
+                if matches!(ev, tray_icon::TrayIconEvent::Click { .. }) {
+                    show_req.store(true, Ordering::Relaxed);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     });
 }

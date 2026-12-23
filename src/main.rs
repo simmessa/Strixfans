@@ -181,6 +181,26 @@ pub(crate) fn writer_connect() -> Option<std::os::unix::net::UnixStream> {
     std::os::unix::net::UnixStream::connect(writer_socket()).ok()
 }
 
+/// Power-mode handoff between the GUI child and the tray parent: the GUI
+/// writes the active mode here at startup and on every change; the tray
+/// polls it and recolors its fan icon accordingly.
+pub(crate) fn tray_mode_file() -> PathBuf {
+    let uid = unsafe { libc::getuid() };
+    runtime_dir().join(format!("strix-fans-tray-{}.mode", uid))
+}
+
+pub(crate) fn set_tray_mode(mode: &str) {
+    let _ = std::fs::write(tray_mode_file(), mode);
+}
+
+pub(crate) fn read_tray_mode() -> String {
+    std::fs::read_to_string(tray_mode_file())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "balanced".into())
+}
+
 /// Spawn the root writer via pkexec, at most once per 15 s so a cancelled
 /// prompt does not turn into a prompt storm.
 static LAST_SPAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

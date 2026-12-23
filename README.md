@@ -89,9 +89,12 @@ the compositor destroys the surface without a cancellable close event,
 so no in-window interception is possible) simply ends the GUI child
 while the icon stays in the tray. **Show window** launches a fresh GUI
 process; **Exit** is the only real quit and ends parent and GUI
-together. When no tray host is available the window close button exits
-normally, since staying resident would strand the app; the missing tray
-is logged.
+together. The tray fan icon mirrors the active power state - green in
+Quiet, yellow in Balanced, red in Performance - and recolors as soon as
+the mode changes. Double-clicking the icon shows the window, the same
+as **Show window** in the menu. When no tray host is available the
+window close button exits normally, since staying resident would strand
+the app; the missing tray is logged.
 On desktops without a tray host the app runs window-only and the failure
 is logged.
 
