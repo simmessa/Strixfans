@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Color32, Id, Rect, Sense, Stroke, Ui, Vec2};
@@ -54,13 +54,6 @@ pub struct MyApp {
     show_bench: bool,
     bench_dur_idx: usize,
     bench: Option<BenchRun>,
-    /// set by the tray thread once the icon is registered
-    tray_active: Arc<AtomicBool>,
-    /// set by the tray thread when "Show window" is picked
-    show_req: Arc<AtomicBool>,
-    /// live egui Context handle for the tray thread to wake the GUI
-    ctx_slot: Arc<Mutex<Option<egui::Context>>>,
-    hidden: bool,
 }
 
 fn mode_color(p: &Palette, mode: &str) -> (Color32, Color32) {
@@ -80,11 +73,7 @@ fn cap(s: &str) -> String {
 }
 
 impl MyApp {
-    pub fn new(
-        ctx_slot: Arc<Mutex<Option<egui::Context>>>,
-        tray_active: Arc<AtomicBool>,
-        show_req: Arc<AtomicBool>,
-    ) -> Self {
+    pub fn new() -> Self {
         let home = autostart::home();
         // env vars win, else follow the desktop's color scheme
         let dark = if std::env::var_os("STRIXFANS_DARK").is_some() {
@@ -111,10 +100,6 @@ impl MyApp {
             show_bench: false,
             bench_dur_idx: 1,
             bench: None,
-            tray_active,
-            show_req,
-            ctx_slot,
-            hidden: false,
         }
     }
 
@@ -223,29 +208,6 @@ impl MyApp {
 
 impl eframe::App for MyApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // hand the live context to the tray thread so it can wake the GUI
-        if let Ok(mut slot) = self.ctx_slot.lock() {
-            *slot = Some(ctx.clone());
-        }
-        // tray "Show window": un-hide and focus
-        if self.show_req.swap(false, Ordering::Relaxed) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            self.hidden = false;
-        }
-        // closing the window hides it to the tray; only the tray menu
-        // "Exit" really quits (and only when a tray is available)
-        if ctx.input(|i| i.viewport().close_requested()) && !self.hidden {
-            if self.tray_active.load(Ordering::Relaxed) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                self.hidden = true;
-            }
-        }
-        // a hidden window paints no frames; poll the tray flags anyway
-        if self.hidden {
-            ctx.request_repaint_after(Duration::from_millis(200));
-        }
         ctx.set_visuals(theme::visuals(self.dark));
         let p = theme::palette(self.dark);
 
@@ -1096,7 +1058,6 @@ pub fn spawn_tray(
     tray_active: Arc<AtomicBool>,
     show_req: Arc<AtomicBool>,
     exit: Arc<AtomicBool>,
-    ctx_slot: Arc<Mutex<Option<egui::Context>>>,
 ) {
     std::thread::spawn(move || {
         use tray_icon::menu::{Menu, MenuEvent, MenuItem};
@@ -1138,20 +1099,11 @@ pub fn spawn_tray(
             if let Ok(ev) = MenuEvent::receiver().try_recv() {
                 let id = ev.id.0.clone();
                 if id == "close" {
-                    // disarm the hide-on-close interception so the window
-                    // close really terminates the process
                     tray_active.store(false, Ordering::Relaxed);
                     exit.store(true, Ordering::Relaxed);
-                    if let Some(ctx) = ctx_slot.lock().ok().and_then(|s| s.clone()) {
-                        ctx.request_repaint();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
                     break;
                 } else if id == "show" {
                     show_req.store(true, Ordering::Relaxed);
-                    if let Some(ctx) = ctx_slot.lock().ok().and_then(|s| s.clone()) {
-                        ctx.request_repaint();
-                    }
                 }
             } else {
                 std::thread::sleep(std::time::Duration::from_millis(100));

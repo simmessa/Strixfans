@@ -83,13 +83,15 @@ background).
 ## System tray
 
 The app stays in the system tray (StatusNotifierItem / KSNI, pure Rust —
-no GTK or appindicator library needed). Closing the window keeps the app
-resident: the GUI runs on its own thread, and on Wayland — where the
-compositor destroys the surface without a cancellable close event — the
-process simply stays alive in the tray until the tray menu offers
-**Show window** again (a fresh window is created) or **Exit** (the only
-real quit). When no tray host is available the window close button exits
-normally, since hiding would strand the app; the missing tray is logged.
+no GTK or appindicator library needed). The GUI runs as a child process
+of the tray-resident parent, which is why closing the window (on Wayland
+the compositor destroys the surface without a cancellable close event,
+so no in-window interception is possible) simply ends the GUI child
+while the icon stays in the tray. **Show window** launches a fresh GUI
+process; **Exit** is the only real quit and ends parent and GUI
+together. When no tray host is available the window close button exits
+normally, since staying resident would strand the app; the missing tray
+is logged.
 On desktops without a tray host the app runs window-only and the failure
 is logged.
 

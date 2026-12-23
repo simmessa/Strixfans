@@ -9,7 +9,7 @@ mod theme;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Append to a user-readable log; desktop launchers (transient systemd user
 /// units) swallow stderr, so failures must survive in a file.
@@ -319,6 +319,17 @@ fn main() {
         let uid = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
         std::process::exit(run_writer(&sock, pid, uid));
     }
+    if args.get(1).map(|s| s.as_str()) == Some("--gui") {
+        // child process: exit together with the tray parent
+        let ppid: i32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+        std::thread::spawn(move || loop {
+            if ppid > 0 && unsafe { libc::kill(ppid, 0) } != 0 {
+                std::process::exit(0);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        std::process::exit(if run_gui() { 0 } else { 1 });
+    }
 
     ensure_display_env();
     if std::env::var_os("DISPLAY").is_none()
@@ -335,88 +346,66 @@ fn main() {
     let exit = Arc::new(AtomicBool::new(false));
     let show_req = Arc::new(AtomicBool::new(false));
     let tray_active = Arc::new(AtomicBool::new(false));
-    let ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
-    app::spawn_tray(
-        tray_active.clone(),
-        show_req.clone(),
-        exit.clone(),
-        ctx_slot.clone(),
-    );
+    app::spawn_tray(tray_active.clone(), show_req.clone(), exit.clone());
 
-    // The GUI runs on its own thread. On Wayland the compositor's close
-    // button destroys the surface without a cancellable event, so the
-    // event loop simply ends; the process then stays resident in the tray
-    // (while a tray host is available) and the tray recreates the window
-    // on "Show window". Only the tray menu "Exit" ends the process.
+    // The GUI runs as a child *process*: winit allows only one event loop
+    // per process, so a recreated window must be a fresh process. The
+    // parent never opens a window - it owns the tray icon and relaunches
+    // the GUI on tray "Show window"; closing the window simply ends the
+    // child while the process stays resident in the tray. Only tray
+    // "Exit" (or the absence of a tray host) ends the parent.
+    let mut child = spawn_child();
     loop {
-        let (slot, ta, sr) = (ctx_slot.clone(), tray_active.clone(), show_req.clone());
-        let handle = std::thread::spawn(move || run_gui(slot, ta, sr));
-        let ok = match handle.join() {
-            Ok(b) => b,
-            Err(_) => {
-                log_line("Strix Fans: GUI thread panicked");
-                false
+        if let Some(c) = child.as_mut() {
+            match c.try_wait() {
+                Ok(Some(_)) => {
+                    child = None;
+                    if tray_active.load(Ordering::Relaxed) && !exit.load(Ordering::Relaxed) {
+                        log_line("Strix Fans: window gone, staying resident in the tray");
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => child = None,
             }
-        };
-        if !ok {
-            break;
         }
         if exit.load(Ordering::Relaxed) {
             break;
         }
         if !tray_active.load(Ordering::Relaxed) {
-            break;
-        }
-        log_line("Strix Fans: window gone, staying resident in the tray");
-        while !exit.load(Ordering::Relaxed) {
-            if show_req.swap(false, Ordering::Relaxed) {
+            if child.is_none() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+        } else if child.is_none() && show_req.swap(false, Ordering::Relaxed) {
+            child = spawn_child();
         }
-        if exit.load(Ordering::Relaxed) {
-            break;
-        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if let Some(mut c) = child {
+        let _ = c.kill();
+        let _ = c.wait();
     }
 }
 
-fn run_gui(
-    ctx_slot: Arc<Mutex<Option<egui::Context>>>,
-    tray_active: Arc<AtomicBool>,
-    show_req: Arc<AtomicBool>,
-) -> bool {
-    let mut options = eframe::NativeOptions {
+fn spawn_child() -> Option<std::process::Child> {
+    let exe = std::env::current_exe().ok()?;
+    Command::new(exe)
+        .arg("--gui")
+        .arg(std::process::id().to_string())
+        .spawn()
+        .ok()
+}
+
+fn run_gui() -> bool {
+    let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1160.0, 740.0])
             .with_title("Strix Fans"),
         ..Default::default()
     };
-    // the GUI may run on a worker thread (respawn model), so allow a
-    // non-main event loop on the unix backends
-    options.event_loop_builder = Some(Box::new(|builder| {
-        #[cfg(all(
-            unix,
-            not(target_os = "macos"),
-            not(target_os = "ios"),
-            not(target_os = "android")
-        ))]
-        {
-            winit::platform::x11::EventLoopBuilderExtX11::with_any_thread(builder, true);
-            winit::platform::wayland::EventLoopBuilderExtWayland::with_any_thread(
-                builder, true,
-            );
-        }
-    }));
     match eframe::run_native(
         "Strix Fans",
         options,
-        Box::new(move |_cc| {
-            Ok(Box::new(app::MyApp::new(
-                ctx_slot.clone(),
-                tray_active.clone(),
-                show_req.clone(),
-            )))
-        }),
+        Box::new(|_cc| Ok(Box::new(app::MyApp::new()))),
     ) {
         Ok(()) => true,
         Err(e) => {
