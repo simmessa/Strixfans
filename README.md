@@ -79,6 +79,13 @@ binary and the AppImage, then commits and tags. The icon is regenerated
 with `python3 dev/make-icon.py` (stylized fan with a halo, transparent
 background).
 
+## System tray
+
+The app stays in the system tray (StatusNotifierItem / KSNI, pure Rust —
+no GTK or appindicator library needed). The tray menu offers **Show
+window** and **Close**. On desktops without a tray host the app simply
+runs window-only and the failure is logged.
+
 ## Logging
 
 Every error — sysfs reads/writes, pkexec failures, profile/autostart IO,

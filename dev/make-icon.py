@@ -62,9 +62,13 @@ def main():
     hy = 98
     d.ellipse([CX - hrx, hy - hry, CX + hrx, hy + hry], outline=HALO, width=12)
 
-    out = os.path.join(os.path.dirname(__file__), "..", "assets", "icon.png")
-    img.save(os.path.normpath(out))
-    print("wrote", os.path.normpath(out), img.size, img.mode)
+    assets = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "assets"))
+    img.save(os.path.join(assets, "icon.png"))
+    # raw RGBA for the tray icon (tray-icon crate takes raw pixels)
+    tray = img.resize((64, 64), Image.LANCZOS)
+    with open(os.path.join(assets, "tray.rgba"), "wb") as f:
+        f.write(tray.tobytes())
+    print("wrote", assets, "icon.png + tray.rgba")
 
 
 if __name__ == "__main__":

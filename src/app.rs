@@ -52,6 +52,7 @@ pub struct MyApp {
     show_bench: bool,
     bench_dur_idx: usize,
     bench: Option<BenchRun>,
+    tray_started: bool,
 }
 
 fn mode_color(p: &Palette, mode: &str) -> (Color32, Color32) {
@@ -98,6 +99,7 @@ impl MyApp {
             show_bench: false,
             bench_dur_idx: 1,
             bench: None,
+            tray_started: false,
         }
     }
 
@@ -206,6 +208,10 @@ impl MyApp {
 
 impl eframe::App for MyApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.tray_started {
+            self.tray_started = true;
+            spawn_tray(ctx.clone());
+        }
         ctx.set_visuals(theme::visuals(self.dark));
         let p = theme::palette(self.dark);
 
@@ -1036,4 +1042,56 @@ fn dashed(ui: &Ui, a: egui::Pos2, b: egui::Pos2, color: Color32) {
             stroke,
         );
     }
+}
+/// Resident system-tray icon over StatusNotifierItem (KSNI). The menu can
+/// show or close the window. Fails softly when no tray host is present.
+fn spawn_tray(ctx: egui::Context) {
+    std::thread::spawn(move || {
+        use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+        use tray_icon::{Icon, TrayIconBuilder};
+        let rgba: &[u8] = include_bytes!("../assets/tray.rgba");
+        let icon = match Icon::from_rgba(rgba.to_vec(), 64, 64) {
+            Ok(i) => i,
+            Err(e) => {
+                crate::log_error(&format!("tray: bad icon: {}", e));
+                return;
+            }
+        };
+        let menu = Menu::new();
+        let show = MenuItem::with_id("show", "Show window", true, None);
+        let close = MenuItem::with_id("close", "Close", true, None);
+        if menu.append(&show).is_err() || menu.append(&close).is_err() {
+            crate::log_error("tray: could not build menu");
+            return;
+        }
+        let _tray = match TrayIconBuilder::new()
+            .with_tooltip("Strix Fans")
+            .with_icon(icon)
+            .with_menu(Box::new(menu))
+            .build()
+        {
+            Ok(t) => t,
+            Err(e) => {
+                crate::log_error(&format!(
+                    "tray unavailable (no StatusNotifierItem host?): {}",
+                    e
+                ));
+                return;
+            }
+        };
+        loop {
+            if let Ok(ev) = MenuEvent::receiver().try_recv() {
+                let id = ev.id.0.clone();
+                ctx.request_repaint();
+                if id == "close" {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else if id == "show" {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    });
 }
