@@ -1,8 +1,10 @@
 #!/bin/sh
-# Install the newest AppImage from dist/ into ~/Apps for the current user
-# and add a desktop entry so KDE's launcher shows Strix Fans. No root
-# needed: only the entry and icon live under ~/.local/share. Re-run after
-# every new release.
+# Install the newest AppImage from dist/ for the current user and add a
+# desktop entry so KDE's launcher shows Strix Fans. No root needed: only
+# the entry and icon live under ~/.local/share. Re-run after every new
+# release.
+#
+# usage: ./install.sh [install-folder]   (default: ~/Apps)
 set -eu
 
 repo=$(cd "$(dirname "$0")" && pwd)
@@ -15,7 +17,11 @@ if [ -z "$latest" ]; then
     exit 1
 fi
 
-bindir="$HOME/Apps"
+bindir=${1:-$HOME/Apps}
+case $bindir in
+    "~") bindir=$HOME ;;
+    "~/"*) bindir="$HOME/${bindir#\~/}" ;;
+esac
 apps="$HOME/.local/share/applications"
 icondir="$HOME/.local/share/icons/hicolor/512x512/apps"
 mkdir -p "$bindir" "$apps" "$icondir"
@@ -64,4 +70,4 @@ command -v update-desktop-database >/dev/null 2>&1 &&
 
 echo "installed $(basename "$latest") -> $bindir/strix-fans"
 echo "desktop entry: $apps/strix-fans.desktop"
-echo "launch from the app launcher or run ~/Apps/strix-fans"
+echo "launch from the app launcher or run $bindir/strix-fans"

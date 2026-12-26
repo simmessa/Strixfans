@@ -48,7 +48,7 @@ cargo test
 
 ```sh
 ./build-appimage.sh            # → dist/Strix-Fans-v<version>-x86_64.AppImage (~5 MB)
-./install.sh                   # → ~/Apps/strix-fans + KDE desktop entry
+./install.sh [folder]          # → <folder>/strix-fans + KDE desktop entry (default ~/Apps)
 ```
 
 Nothing is bundled except the binary itself; appimagetool/mksquashfs are
