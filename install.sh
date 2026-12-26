@@ -26,7 +26,15 @@ apps="$HOME/.local/share/applications"
 icondir="$HOME/.local/share/icons/hicolor/512x512/apps"
 mkdir -p "$bindir" "$apps" "$icondir"
 
-install -m 0755 "$latest" "$bindir/strix-fans"
+name=$(basename "$latest")
+# the install folder holds exactly this one AppImage: drop older builds
+# and the pre-versioning stable-name copy if present
+for old in "$bindir"/Strix-Fans-*.AppImage; do
+    [ -e "$old" ] || continue
+    rm -f "$old"
+done
+rm -f "$bindir/strix-fans"
+install -m 0755 "$latest" "$bindir/$name"
 
 # icon: prefer the repo asset, else extract it from the AppImage itself
 icon="$icondir/strix-fans.png"
@@ -57,7 +65,7 @@ Version=1.5
 Name=Strix Fans
 GenericName=Fan control
 Comment=EC fan curves and power modes for Strix Halo
-Exec="$bindir/strix-fans"
+Exec="$bindir/$name"
 Icon=$icon_ref
 Terminal=false
 Categories=System;HardwareSettings;
@@ -68,6 +76,6 @@ EOF
 command -v update-desktop-database >/dev/null 2>&1 &&
     update-desktop-database "$apps" >/dev/null 2>&1 || true
 
-echo "installed $(basename "$latest") -> $bindir/strix-fans"
+echo "installed $name -> $bindir/$name"
 echo "desktop entry: $apps/strix-fans.desktop"
-echo "launch from the app launcher or run $bindir/strix-fans"
+echo "launch from the app launcher or run $bindir/$name"
