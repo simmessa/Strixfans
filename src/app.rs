@@ -58,6 +58,24 @@ pub struct MyApp {
     last_tray_mode: String,
 }
 
+/// Sparkline colour: green while cool, amber in the middle, red at 100 °C.
+fn temp_line_color(t: f32) -> Color32 {
+    let lerp = |a: Color32, b: Color32, k: f32| Color32::from_rgb(
+        (a.r() as f32 + (b.r() as f32 - a.r() as f32) * k) as u8,
+        (a.g() as f32 + (b.g() as f32 - a.g() as f32) * k) as u8,
+        (a.b() as f32 + (b.b() as f32 - a.b() as f32) * k) as u8,
+    );
+    let green = Color32::from_rgb(76, 175, 80);
+    let amber = Color32::from_rgb(245, 158, 11);
+    let red = Color32::from_rgb(220, 38, 38);
+    let f = ((t - 40.0) / 60.0).clamp(0.0, 1.0);
+    if f < 0.5 {
+        lerp(green, amber, f * 2.0)
+    } else {
+        lerp(amber, red, (f - 0.5) * 2.0)
+    }
+}
+
 fn mode_color(p: &Palette, mode: &str) -> (Color32, Color32) {
     match mode {
         "curve" => (p.accent, p.accent_soft),
@@ -361,7 +379,7 @@ impl MyApp {
         ui.add_space(6.0);
         // temperature card
         let (card_rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 84.0), Sense::hover());
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 124.0), Sense::hover());
         ui.painter().rect_filled(card_rect, egui::Rounding::same(10), p.panel2);
         let temp = self.snap.as_ref().map(|s| s.temp).unwrap_or(0);
         ui.painter().text(
@@ -378,28 +396,37 @@ impl MyApp {
             egui::FontId::proportional(11.0),
             p.faint,
         );
-        // sparkline
+        // sparkline, coloured by temperature: green cool → red at 100 °C
         if self.hist.len() > 1 {
             let w = card_rect.width() - 28.0;
-            let h = 26.0;
+            let h = 44.0;
             let x0 = card_rect.left() + 14.0;
-            let y0 = card_rect.top() + 52.0;
+            let y0 = card_rect.top() + 66.0;
             let maxv = self.hist.iter().copied().max().unwrap_or(1).max(1) as f32;
             let minv = self.hist.iter().copied().min().unwrap_or(0) as f32;
             let span = (maxv - minv).max(1.0);
             let n = self.hist.len();
-            let pts: Vec<egui::Pos2> = self
+            let pts: Vec<(egui::Pos2, i32)> = self
                 .hist
                 .iter()
                 .enumerate()
                 .map(|(i, v)| {
-                    egui::pos2(
-                        x0 + w * i as f32 / (n - 1) as f32,
-                        y0 + h - h * ((*v) as f32 - minv) / span,
+                    (
+                        egui::pos2(
+                            x0 + w * i as f32 / (n - 1) as f32,
+                            y0 + h - h * ((*v) as f32 - minv) / span,
+                        ),
+                        *v,
                     )
                 })
                 .collect();
-            ui.painter().add(egui::Shape::line(pts, Stroke::new(1.6, p.accent)));
+            for seg in pts.windows(2) {
+                let t = ((seg[0].1 + seg[1].1) / 2) as f32;
+                ui.painter().add(egui::Shape::line_segment(
+                    [seg[0].0, seg[1].0],
+                    egui::Stroke::new(1.6, temp_line_color(t)),
+                ));
+            }
         }
 
         ui.add_space(14.0);
