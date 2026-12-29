@@ -71,7 +71,8 @@ The view shows the live graph with every series labelled: CPU/GPU
 temperature on the left °C axis, the three fan RPM lines (CPU fan 1, CPU
 fan 2, System fan) dashed on the right axis and load on the far-right axis
 — plus Current/Max/Average/Load/Elapsed stats. **Save image** opens a file dialog and writes the graph as
-a PNG (built-in dependency-free encoder) with the default name
+a 1920×1080 PNG (built-in dependency-free encoder, rendered at 2× to match
+the live layout) with the default name
 `strix-fans-benchmark-<timestamp>.png`. The load only reads sysfs, so no
 elevation is involved.
 

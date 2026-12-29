@@ -895,7 +895,7 @@ impl MyApp {
                         egui::RichText::new(format!("{} RPM", FAN_NAMES[i])).size(10.0),
                     );
                 }
-                ui.colored_label(p.green, egui::RichText::new("load").size(10.0));
+                ui.colored_label(p.green, egui::RichText::new("Load").size(10.0));
             });
             ui.add_space(6.0);
 

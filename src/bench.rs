@@ -271,6 +271,8 @@ fn glyph(c: char) -> Option<[u8; 7]> {
         '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
         '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
         'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'l' => [0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
         'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
         'y' => [0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E],
         'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
@@ -301,26 +303,43 @@ fn glyph(c: char) -> Option<[u8; 7]> {
 }
 
 struct Canvas {
+    /// pixel dimensions (logical dimensions multiplied by scale)
     w: u32,
     h: u32,
+    scale: i64,
     px: Vec<u8>,
 }
 
 impl Canvas {
-    fn new(w: u32, h: u32, bg: [u8; 4]) -> Self {
-        let mut px = Vec::with_capacity((w as usize) * (h as usize) * 4);
-        for _ in 0..(w as usize) * (h as usize) {
+    /// Create a canvas whose drawing API uses logical coordinates; every
+    /// logical pixel becomes a scale×scale block in the output image.
+    fn new(w: u32, h: u32, scale: i64, bg: [u8; 4]) -> Self {
+        let pw = w * scale as u32;
+        let ph = h * scale as u32;
+        let mut px = Vec::with_capacity((pw as usize) * (ph as usize) * 4);
+        for _ in 0..(pw as usize) * (ph as usize) {
             px.extend_from_slice(&bg);
         }
-        Canvas { w, h, px }
+        Canvas {
+            w: pw,
+            h: ph,
+            scale,
+            px,
+        }
     }
 
     fn put(&mut self, x: i64, y: i64, c: [u8; 4]) {
-        if x < 0 || y < 0 || x >= self.w as i64 || y >= self.h as i64 {
+        let px = x * self.scale;
+        let py = y * self.scale;
+        if px < 0 || py < 0 || px + self.scale > self.w as i64 || py + self.scale > self.h as i64 {
             return;
         }
-        let i = (y * self.w as i64 + x) as usize * 4;
-        self.px[i..i + 4].copy_from_slice(&c);
+        for dy in 0..self.scale {
+            for dx in 0..self.scale {
+                let i = ((py + dy) * self.w as i64 + px + dx) as usize * 4;
+                self.px[i..i + 4].copy_from_slice(&c);
+            }
+        }
     }
 
     fn line(&mut self, x0: i64, y0: i64, x1: i64, y1: i64, c: [u8; 4]) {
@@ -413,7 +432,8 @@ pub fn encode(
         [FAN_RGB[1][0], FAN_RGB[1][1], FAN_RGB[1][2], 255],
         [FAN_RGB[2][0], FAN_RGB[2][1], FAN_RGB[2][2], 255],
     ];
-    let mut cv = Canvas::new(w, h, bg);
+    // render at 2x so the saved image is crisp and close to the live view
+    let mut cv = Canvas::new(w, h, 2, bg);
 
     // left: temperatures, right: fan RPM, far right: system load
     let left = 64i64;
@@ -448,7 +468,7 @@ pub fn encode(
         ("fan1", fans[0]),
         ("fan2", fans[1]),
         ("System fan", fans[2]),
-        ("load", green),
+        ("Load", green),
     ];
     let mut lx = left;
     for (label, colour) in legend {
@@ -457,7 +477,7 @@ pub fn encode(
     }
     cv.text(left, 40, "CPU GPU °C", text, 1);
     cv.text(right + 8, 40, "RPM", text, 1);
-    cv.text(load_axis, 40, "load", text, 1);
+    cv.text(load_axis, 40, "Load", text, 1);
 
     // grid + temperature axis
     for i in 0..=4 {
@@ -560,7 +580,7 @@ pub fn encode(
         }
     }
 
-    Ok(png_encode(w, h, &cv.px))
+    Ok(png_encode(cv.w, cv.h, &cv.px))
 }
 
 /// Write the graph PNG to a timestamped file under `dir`.
@@ -666,8 +686,8 @@ mod tests {
         let data = std::fs::read(&path).unwrap();
         assert_eq!(&data[0..8], b"\x89PNG\r\n\x1a\n");
         // IHDR width/height big-endian at offset 16
-        assert_eq!(u32::from_be_bytes(data[16..20].try_into().unwrap()), 960);
-        assert_eq!(u32::from_be_bytes(data[20..24].try_into().unwrap()), 540);
+        assert_eq!(u32::from_be_bytes(data[16..20].try_into().unwrap()), 1920);
+        assert_eq!(u32::from_be_bytes(data[20..24].try_into().unwrap()), 1080);
         if std::env::var_os("STRIXFANS_KEEP_PNG").is_none() {
             std::fs::remove_file(&path).unwrap();
         }
