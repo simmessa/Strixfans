@@ -77,9 +77,9 @@ one.
 
 <img src="assets/Screenshot_20261229_092601.png" alt="Strix Fans benchmark view" width="50%">
 
-The **Benchmark** tab runs a heat-soak test: one deterministic worker per
-logical core (fixed integer/float kernel, so runs are reproducible) keeps
-the CPU at 100% load for 30/60/120 s while a sampler records CPU and GPU
+The **Benchmark** tab runs CPU and GPU heat-soak tests. The CPU test uses one
+deterministic worker per logical core (fixed integer/float kernel, so runs are
+reproducible) to keep the CPU at 100% load for 30/60/120 s while a sampler records CPU and GPU
 temperature, all three fan RPMs and the 1-minute system load at 1 Hz.
 The view shows the live graph with every series labelled: CPU/GPU
 temperature on the left °C axis, the three fan RPM lines (CPU fan 1, CPU
@@ -93,6 +93,20 @@ view shows the actual sampled value. **Save HTML** writes a self-contained
 SVG/JavaScript version with the same hover tooltip. The live view and both
 exports carry a “Benchmark made with Strix Fans version vX.Y.Z” heading.
 The load only reads sysfs, so no elevation is involved.
+
+### GPU benchmark
+
+Select **GPU** in the Benchmark view for a second heat-soak mode. A deterministic
+WGSL compute kernel runs through `wgpu` for 30/60/120 s while the app records
+GPU temperature and, when available, `amdgpu` `gpu_busy_percent` utilization at
+1 Hz. The live graph and both exports show GPU temperature and utilization with
+hover values, stats, and the same versioned PNG/HTML export behavior. GPU export
+filenames use the `strix-fans-gpu-benchmark-` prefix.
+
+GPU benchmarking requires a working GPU compute adapter and an `amdgpu`
+`temp1_input` sensor; utilization is optional. It runs in the user session and
+does not require elevation. If compute initialization fails, the app reports the
+error instead of starting a run.
 
 ## Releases
 

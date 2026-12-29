@@ -80,6 +80,29 @@ fn parse_int(value: &str, what: &str) -> i32 {
 static GPU_TEMP_ERROR_LOGGED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Find the first amdgpu hwmon directory below `base`.
+fn gpu_hwmon_dir(base: &std::path::Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(base).ok()?;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let is_amdgpu = fs::read_to_string(dir.join("name"))
+            .map(|s| s.trim() == "amdgpu")
+            .unwrap_or(false);
+        if is_amdgpu {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// Read GPU temperature from an explicit hwmon directory (used by tests and
+/// the GPU benchmark's injectable sensor source).
+pub fn read_gpu_temp_from(base: &std::path::Path) -> Option<i32> {
+    let dir = gpu_hwmon_dir(base)?;
+    let raw = fs::read_to_string(dir.join("temp1_input")).ok()?;
+    Some(raw.trim().parse::<i32>().ok()? / 1000)
+}
+
 /// GPU temperature in °C from the amdgpu hwmon sensor (temp1_input is in
 /// millidegrees). Returns None when no amdgpu sensor is present; the
 /// failure is logged only once so polling does not spam the log.
@@ -87,49 +110,27 @@ pub fn read_gpu_temp() -> Option<i32> {
     let base = std::env::var_os("STRIXFANS_HWMON")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/sys/class/hwmon"));
-    let mut failure = None;
-    if let Ok(entries) = fs::read_dir(&base) {
-        for entry in entries.flatten() {
-            let dir = entry.path();
-            let is_amdgpu = fs::read_to_string(dir.join("name"))
-                .map(|s| s.trim() == "amdgpu")
-                .unwrap_or(false);
-            if !is_amdgpu {
-                continue;
-            }
-            let input = dir.join("temp1_input");
-            match fs::read_to_string(&input) {
-                Ok(raw) => match raw.trim().parse::<i32>() {
-                    Ok(milli) => {
-                        GPU_TEMP_ERROR_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
-                        return Some(milli / 1000);
-                    }
-                    Err(e) => {
-                        failure = Some(format!(
-                            "parsing GPU temperature '{}': {}",
-                            raw.trim(),
-                            e
-                        ));
-                    }
-                },
-                Err(e) => {
-                    failure = Some(format!(
-                        "reading GPU temperature {}: {}",
-                        input.display(),
-                        e
-                    ));
-                }
-            }
-            break;
-        }
+    let result = read_gpu_temp_from(&base);
+    if result.is_some() {
+        GPU_TEMP_ERROR_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
+    } else if !GPU_TEMP_ERROR_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        crate::log_error("GPU temperature unavailable");
     }
-    if failure.is_none() {
-        failure = Some("GPU temperature: no amdgpu hwmon temp1_input found".into());
-    }
-    if !GPU_TEMP_ERROR_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        crate::log_error(failure.unwrap_or_else(|| "GPU temperature unavailable".into()));
-    }
-    None
+    result
+}
+
+/// Read amdgpu's busy percentage from an explicit hwmon directory.
+pub fn read_gpu_busy_from(base: &std::path::Path) -> Option<f32> {
+    let dir = gpu_hwmon_dir(base)?;
+    let raw = fs::read_to_string(dir.join("gpu_busy_percent")).ok()?;
+    Some(raw.trim().parse::<f32>().ok()?.clamp(0.0, 100.0))
+}
+
+pub fn read_gpu_busy() -> Option<f32> {
+    let base = std::env::var_os("STRIXFANS_HWMON")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/sys/class/hwmon"));
+    read_gpu_busy_from(&base)
 }
 
 pub struct Backend {
@@ -353,11 +354,14 @@ mod tests {
         std::fs::create_dir_all(dir.join("hwmon3")).unwrap();
         std::fs::write(dir.join("hwmon3/name"), "amdgpu\n").unwrap();
         std::fs::write(dir.join("hwmon3/temp1_input"), "79000\n").unwrap();
+        std::fs::write(dir.join("hwmon3/gpu_busy_percent"), "87.5\n").unwrap();
         std::env::set_var("STRIXFANS_HWMON", &dir);
         let temp = read_gpu_temp();
+        let busy = read_gpu_busy_from(&dir);
         std::env::remove_var("STRIXFANS_HWMON");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(temp, Some(79));
+        assert_eq!(busy, Some(87.5));
     }
 
     fn fake_tree_named(tag: &str) -> PathBuf {

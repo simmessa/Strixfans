@@ -2809,10 +2809,12 @@ dependencies = [
  "eframe",
  "egui",
  "libc",
+ "pollster",
  "rfd",
  "serde",
  "serde_json",
  "tray-icon",
+ "wgpu",
 ]
 
 [[package]]

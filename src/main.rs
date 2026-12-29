@@ -3,6 +3,7 @@ mod autostart;
 mod backend;
 mod bench;
 mod curve;
+mod gpu_load;
 mod profile;
 mod theme;
 

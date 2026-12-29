@@ -148,7 +148,7 @@ impl BenchRun {
     }
 
     pub fn finished(&self) -> bool {
-        self.elapsed() >= self.duration
+        self.elapsed() >= self.duration || self.stop.load(Ordering::Relaxed)
     }
 
     pub fn stop(&self) {
@@ -168,6 +168,122 @@ impl BenchRun {
     }
 
     pub fn samples(&self) -> Vec<Sample> {
+        self.samples.lock().map(|v| v.clone()).unwrap_or_default()
+    }
+}
+
+/// One GPU benchmark sample. Missing sensor values are retained as `None` so
+/// graph lines can skip sensor gaps instead of inventing data.
+#[derive(Clone, Copy, Debug)]
+pub struct GpuSample {
+    pub elapsed: u64,
+    pub gpu_temp: Option<i32>,
+    pub gpu_busy: Option<f32>,
+}
+
+/// GPU heat-soak run: a compute-load worker plus a 1 Hz sensor sampler.
+pub struct GpuBenchRun {
+    pub started: Instant,
+    pub duration: Duration,
+    samples: Arc<Mutex<Vec<GpuSample>>>,
+    stop: Arc<AtomicBool>,
+    sampler: Option<JoinHandle<()>>,
+    load: crate::gpu_load::GpuLoad,
+    joined: bool,
+}
+
+impl GpuBenchRun {
+    /// Start a real GPU compute run. Initialization failures are returned to
+    /// the UI before a benchmark is installed.
+    pub fn start(duration: Duration) -> Result<Self, String> {
+        let load = crate::gpu_load::GpuLoad::start(duration)?;
+        Ok(Self::start_with_load(duration, None, load))
+    }
+
+    /// Start with explicit sensor and load sources. This keeps the state
+    /// machine testable without a physical GPU.
+    pub fn start_with_load(
+        duration: Duration,
+        hwmon: Option<std::path::PathBuf>,
+        load: crate::gpu_load::GpuLoad,
+    ) -> Self {
+        let samples: Arc<Mutex<Vec<GpuSample>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let sampler_stop = stop.clone();
+        let sampler_samples = samples.clone();
+        let sampler = std::thread::Builder::new()
+            .name("gpu-bench-sampler".into())
+            .spawn(move || {
+                while !sampler_stop.load(Ordering::Relaxed) {
+                    if started.elapsed() > duration + Duration::from_secs(2) {
+                        break;
+                    }
+                    let (temp, busy) = match &hwmon {
+                        Some(base) => (
+                            crate::backend::read_gpu_temp_from(base),
+                            crate::backend::read_gpu_busy_from(base),
+                        ),
+                        None => (
+                            crate::backend::read_gpu_temp(),
+                            crate::backend::read_gpu_busy(),
+                        ),
+                    };
+                    let elapsed = started.elapsed().as_secs();
+                    if let Ok(mut values) = sampler_samples.lock() {
+                        if values
+                            .last()
+                            .map(|sample| sample.elapsed < elapsed)
+                            .unwrap_or(true)
+                        {
+                            values.push(GpuSample {
+                                elapsed,
+                                gpu_temp: temp,
+                                gpu_busy: busy,
+                            });
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            })
+            .expect("spawn GPU benchmark sampler");
+        Self {
+            started,
+            duration,
+            samples,
+            stop,
+            sampler: Some(sampler),
+            load,
+            joined: false,
+        }
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    pub fn finished(&self) -> bool {
+        self.elapsed() >= self.duration || self.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.load.stop();
+    }
+
+    pub fn join(&mut self) {
+        if self.joined {
+            return;
+        }
+        self.joined = true;
+        self.stop();
+        if let Some(handle) = self.sampler.take() {
+            let _ = handle.join();
+        }
+        self.load.join();
+    }
+
+    pub fn samples(&self) -> Vec<GpuSample> {
         self.samples.lock().map(|v| v.clone()).unwrap_or_default()
     }
 }
@@ -278,6 +394,17 @@ fn glyph(c: char) -> Option<[u8; 7]> {
         'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
         'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
         'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'b' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E],
+        'h' => [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x11],
+        'i' => [0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E],
+        'k' => [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
+        'w' => [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A],
+        'x' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11],
+        'v' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        '%' => [0x19, 0x1A, 0x02, 0x04, 0x08, 0x0B, 0x13],
         'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
         'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
         'f' => [0x06, 0x09, 0x08, 0x1C, 0x08, 0x08, 0x08],
@@ -764,6 +891,257 @@ pub fn save_html_to(
     std::fs::write(path, html).map_err(|e| format!("writing {}: {}", path.display(), e))
 }
 
+/// Render a GPU benchmark graph to a 1920×1080 PNG.
+pub fn encode_gpu_png(
+    samples: &[GpuSample],
+    duration_secs: u64,
+    p: &Palette,
+) -> Result<Vec<u8>, String> {
+    if samples.is_empty() {
+        return Err("no GPU samples to save".into());
+    }
+    let (w, h) = (960u32, 540u32);
+    let bg = [p.panel.r(), p.panel.g(), p.panel.b(), 255];
+    let grid = [p.border.r(), p.border.g(), p.border.b(), 255];
+    let text = [p.faint.r(), p.faint.g(), p.faint.b(), 255];
+    let accent = [p.accent.r(), p.accent.g(), p.accent.b(), 255];
+    let green = [p.green.r(), p.green.g(), p.green.b(), 255];
+    let gpu = accent;
+    let mut cv = Canvas::new(w, h, 2, bg);
+    let left = 64i64;
+    let right = w as i64 - 140;
+    let top = 64i64;
+    let bottom = h as i64 - 48;
+    let temps: Vec<i32> = samples.iter().filter_map(|s| s.gpu_temp).collect();
+    let (tmin, tmax) = temps
+        .iter()
+        .min()
+        .zip(temps.iter().max())
+        .map(|(a, b)| (*a, *b))
+        .unwrap_or((40, 100));
+    let y_lo = (tmin - 5).max(0);
+    let y_hi = (tmax + 5).max(y_lo + 10);
+    let duration = duration_secs.max(1) as i64;
+    let x_of = |s: u64| left + (right - left) * (s as i64).min(duration) / duration;
+    let y_temp = |t: i32| {
+        bottom - (bottom - top) * (t - y_lo) as i64 / (y_hi - y_lo) as i64
+    };
+    let y_busy = |v: f32| {
+        bottom - ((bottom - top) as f32 * (v.clamp(0.0, 100.0) / 100.0)) as i64
+    };
+
+    cv.text(
+        left,
+        2,
+        &format!(
+            "GPU benchmark made with Strix Fans version v{}",
+            env!("CARGO_PKG_VERSION")
+        ),
+        text,
+        1,
+    );
+    cv.text(left, 18, "GPU temp", accent, 2);
+    cv.text(left + 150, 18, "GPU busy", green, 2);
+    cv.text(left, 40, "GPU °C", text, 1);
+    cv.text(right + 8, 40, "Busy %", text, 1);
+
+    for i in 0..=4 {
+        let t = y_lo + (y_hi - y_lo) * i / 4;
+        let y = y_temp(t);
+        for x in left..=right {
+            cv.put(x, y, grid);
+        }
+        cv.text(left - 44, y - 7, &format!("{}°C", t), text, 2);
+        let busy = 100.0 * (4 - i) as f32 / 4.0;
+        cv.text(
+            right + 8,
+            top + (bottom - top) * i as i64 / 4 - 7,
+            &format!("{:.0}%", busy),
+            text,
+            2,
+        );
+    }
+    for i in 0..=4 {
+        let s = duration_secs * i as u64 / 4;
+        let x = x_of(s);
+        for y in top..=bottom {
+            cv.put(x, y, grid);
+        }
+        cv.text(x - 10, bottom + 12, &format!("{}s", s), text, 2);
+    }
+
+    for pair in samples.windows(2) {
+        if let (Some(a), Some(b)) = (pair[0].gpu_busy, pair[1].gpu_busy) {
+            cv.line(
+                x_of(pair[0].elapsed),
+                y_busy(a),
+                x_of(pair[1].elapsed),
+                y_busy(b),
+                green,
+            );
+        }
+        if let (Some(a), Some(b)) = (pair[0].gpu_temp, pair[1].gpu_temp) {
+            cv.line(
+                x_of(pair[0].elapsed),
+                y_temp(a),
+                x_of(pair[1].elapsed),
+                y_temp(b),
+                gpu,
+            );
+        }
+    }
+    if let Some(last) = samples.last() {
+        if let Some(temp) = last.gpu_temp {
+            let (cx, cy) = (x_of(last.elapsed), y_temp(temp));
+            for dy in -3..=3i64 {
+                for dx in -3..=3i64 {
+                    if dx * dx + dy * dy <= 9 {
+                        cv.put(cx + dx, cy + dy, gpu);
+                    }
+                }
+            }
+        }
+        if let Some(busy) = last.gpu_busy {
+            let (cx, cy) = (x_of(last.elapsed), y_busy(busy));
+            for dy in -3..=3i64 {
+                for dx in -3..=3i64 {
+                    if dx * dx + dy * dy <= 9 {
+                        cv.put(cx + dx, cy + dy, green);
+                    }
+                }
+            }
+        }
+    }
+    Ok(png_encode(cv.w, cv.h, &cv.px))
+}
+
+pub fn save_gpu_png_to(
+    samples: &[GpuSample],
+    duration_secs: u64,
+    p: &Palette,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let bytes = encode_gpu_png(samples, duration_secs, p)?;
+    std::fs::write(path, bytes).map_err(|e| format!("writing {}: {}", path.display(), e))
+}
+
+/// Self-contained interactive HTML export for the GPU graph.
+pub fn encode_gpu_html(
+    samples: &[GpuSample],
+    duration_secs: u64,
+    p: &Palette,
+) -> Result<String, String> {
+    if samples.is_empty() {
+        return Err("no GPU samples to save".into());
+    }
+    let data = samples
+        .iter()
+        .map(|s| {
+            let temp = s
+                .gpu_temp
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into());
+            let busy = s
+                .gpu_busy
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into());
+            format!("{{t:{},gpu:{},busy:{}}}", s.elapsed, temp, busy)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let html = r##"<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Strix Fans GPU benchmark</title>
+<style>
+ body{margin:0;background:__BG__;font-family:-apple-system,"Segoe UI",Inter,Arial,sans-serif}
+ h1{font-size:18px;font-weight:650;margin:0 0 12px;color:__TEXT__}
+ #wrap{position:relative;width:960px;max-width:100%;margin:24px auto}
+ svg{width:100%;height:auto;display:block;background:__PANEL__;border:1px solid __GRID__;border-radius:14px}
+ #tip{display:none;position:absolute;pointer-events:none;background:__PANEL__;color:__TEXT__;
+      border:1px solid __GRID__;border-radius:8px;padding:6px 9px;font-size:12px;line-height:1.4;
+      box-shadow:0 2px 8px rgba(0,0,0,.18);white-space:nowrap}
+</style></head><body>
+<h1>GPU benchmark made with Strix Fans version v__VERSION__</h1>
+<div id="wrap"><svg id="graph" viewBox="0 0 960 540"></svg><div id="tip"></div></div>
+<script>
+const SAMPLES=__SAMPLES__;
+const DURATION=__DURATION__;
+const C={bg:'__BG__',panel:'__PANEL__',grid:'__GRID__',text:'__TEXT__',faint:'__FAINT__',
+ accent:'__ACCENT__',green:'__GREEN__',gpu:'__GPU__'};
+const W=960,H=540,left=64,right=820,topY=64,bottomY=492;
+const svg=document.getElementById('graph'),tip=document.getElementById('tip');
+const NS='http://www.w3.org/2000/svg';
+function el(name,attrs,content){const e=document.createElementNS(NS,name);
+ for(const k in attrs)e.setAttribute(k,attrs[k]);if(content!=null)e.textContent=content;svg.appendChild(e);return e;}
+function line(x1,y1,x2,y2,color,width){el('line',{x1,y1,x2,y2,stroke:color,'stroke-width':width});}
+function label(x,y,s,color,size,anchor){el('text',{x,y,fill:color,'font-size':size,
+ 'font-family':'Arial,sans-serif','text-anchor':anchor||'start'},s);}
+const temps=SAMPLES.map(s=>s.gpu).filter(v=>v!=null);
+const tMin=temps.length?Math.min(...temps):40,tMax=temps.length?Math.max(...temps):100;
+const yLo=Math.max(0,tMin-5),yHi=Math.max(tMax+5,yLo+10);
+const xOf=t=>left+(right-left)*Math.min(t/DURATION,1);
+const yTemp=t=>bottomY-(bottomY-topY)*(t-yLo)/(yHi-yLo);
+const yBusy=v=>bottomY-(bottomY-topY)*Math.max(0,Math.min(v,100))/100;
+for(let i=0;i<=4;i++){
+ const y=topY+(bottomY-topY)*i/4;line(left,y,right,y,C.grid,1);
+ label(left-8,y+4,(yHi-(yHi-yLo)*i/4).toFixed(0)+'°C',C.faint,12,'end');
+ label(right+8,y+4,Math.round(100*(4-i)/4)+'%',C.faint,12,'start');
+}
+for(let i=0;i<=4;i++){const t=DURATION*i/4,x=xOf(t);line(x,topY,x,bottomY,C.grid,1);
+ label(x,bottomY+18,t.toFixed(0)+'s',C.faint,12,'middle');}
+label(left,40,'GPU °C',C.faint,11);label(right+8,40,'Busy %',C.faint,11);
+const series=[
+ {short:'GPU',name:'GPU temperature',unit:'°C',color:C.gpu,get:s=>s.gpu,y:yTemp},
+ {short:'Busy',name:'GPU utilization',unit:'%',color:C.green,get:s=>s.busy,y:yBusy}
+];
+const segments=[];let lx=left;
+for(const s of series){
+ line(lx,24,lx+18,24,s.color,2);label(lx+24,28,s.short,s.color,13);lx+=s.short.length*8+52;
+ for(let i=0;i<SAMPLES.length-1;i++){
+  const a=s.get(SAMPLES[i]),b=s.get(SAMPLES[i+1]);if(a==null||b==null)continue;
+  const seg={x1:xOf(SAMPLES[i].t),y1:s.y(a),x2:xOf(SAMPLES[i+1].t),y2:s.y(b),
+   t1:SAMPLES[i].t,v1:a,t2:SAMPLES[i+1].t,v2:b,name:s.name,unit:s.unit};
+  segments.push(seg);line(seg.x1,seg.y1,seg.x2,seg.y2,s.color,2);
+ }
+}
+function dist(x,y,s){const dx=s.x2-s.x1,dy=s.y2-s.y1;const l2=dx*dx+dy*dy;
+ let t=l2?((x-s.x1)*dx+(y-s.y1)*dy)/l2:0;t=Math.max(0,Math.min(1,t));
+ const px=s.x1+t*dx,py=s.y1+t*dy;return Math.hypot(x-px,y-py);}
+svg.addEventListener('mousemove',e=>{const r=svg.getBoundingClientRect();
+ const x=(e.clientX-r.left)*W/r.width,y=(e.clientY-r.top)*H/r.height;let best=null;
+ for(const s of segments){const d=dist(x,y,s);if(d<=8&&(!best||d<best.d))best={d,s};}
+ if(best){const s=best.s;const first=Math.abs(x-s.x1)<=Math.abs(x-s.x2);
+  const t=first?s.t1:s.t2,v=first?s.v1:s.v2;
+  tip.innerHTML='<b>'+s.name+'</b><br>'+t+'s · '+v+(s.unit?' '+s.unit:'');
+  tip.style.display='block';tip.style.left=(e.clientX-r.left+14)+'px';
+  tip.style.top=(e.clientY-r.top+14)+'px';
+ }else tip.style.display='none';});
+svg.addEventListener('mouseleave',()=>tip.style.display='none');
+</script></body></html>"##;
+    Ok(html
+        .replace("__SAMPLES__", &format!("[{}]", data))
+        .replace("__DURATION__", &duration_secs.to_string())
+        .replace("__VERSION__", env!("CARGO_PKG_VERSION"))
+        .replace("__BG__", &hex_color(p.bg))
+        .replace("__PANEL__", &hex_color(p.panel))
+        .replace("__GRID__", &hex_color(p.border))
+        .replace("__TEXT__", &hex_color(p.text))
+        .replace("__FAINT__", &hex_color(p.faint))
+        .replace("__ACCENT__", &hex_color(p.accent))
+        .replace("__GREEN__", &hex_color(p.green))
+        .replace("__GPU__", &hex_color(p.accent)))
+}
+
+pub fn save_gpu_html_to(
+    samples: &[GpuSample],
+    duration_secs: u64,
+    p: &Palette,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let html = encode_gpu_html(samples, duration_secs, p)?;
+    std::fs::write(path, html).map_err(|e| format!("writing {}: {}", path.display(), e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,6 +1157,17 @@ mod tests {
             std::fs::create_dir_all(&d).unwrap();
             std::fs::write(d.join("rpm"), (2000 + fan * 100).to_string()).unwrap();
         }
+        dir
+    }
+
+    fn fake_hwmon(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("sf-gpu-hwmon-{}-{}", std::process::id(), tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gpu = dir.join("amdgpu");
+        std::fs::create_dir_all(&gpu).unwrap();
+        std::fs::write(gpu.join("name"), "amdgpu\n").unwrap();
+        std::fs::write(gpu.join("temp1_input"), "79000\n").unwrap();
+        std::fs::write(gpu.join("gpu_busy_percent"), "87.5\n").unwrap();
         dir
     }
 
@@ -875,6 +1264,68 @@ mod tests {
         assert_eq!(u32::from_be_bytes(data[20..24].try_into().unwrap()), 1080);
         if std::env::var_os("STRIXFANS_KEEP_PNG").is_none() {
             std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn gpu_run_records_samples_and_stops() {
+        let hwmon = fake_hwmon("run");
+        let duration = Duration::from_millis(1500);
+        let load = crate::gpu_load::GpuLoad::fake(duration);
+        let mut run = GpuBenchRun::start_with_load(duration, Some(hwmon), load);
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!run.finished());
+        std::thread::sleep(Duration::from_millis(1400));
+        assert!(run.finished());
+        run.join();
+        let samples = run.samples();
+        assert!(!samples.is_empty(), "expected GPU samples");
+        assert!(samples.iter().all(|sample| sample.gpu_temp == Some(79)));
+        assert!(samples.iter().all(|sample| sample.gpu_busy == Some(87.5)));
+    }
+
+    #[test]
+    fn gpu_html_has_hover_and_busy_label() {
+        let samples = vec![
+            GpuSample {
+                elapsed: 0,
+                gpu_temp: Some(70),
+                gpu_busy: Some(90.0),
+            },
+            GpuSample {
+                elapsed: 1,
+                gpu_temp: Some(72),
+                gpu_busy: Some(95.5),
+            },
+        ];
+        let p = crate::theme::palette(false);
+        let html = encode_gpu_html(&samples, 60, &p).unwrap();
+        assert!(html.contains("GPU utilization"));
+        assert!(html.contains("mousemove"));
+        assert!(html.contains("tip.style.top="));
+        assert!(html.contains("const SAMPLES="));
+        assert!(html.contains("GPU benchmark made with Strix Fans version v"));
+        if std::env::var_os("STRIXFANS_KEEP_HTML").is_some() {
+            std::fs::write("/tmp/sf-gpu-bench-hover.html", &html).unwrap();
+        }
+    }
+
+    #[test]
+    fn gpu_png_is_well_formed() {
+        let samples: Vec<GpuSample> = (0..60u64)
+            .map(|i| GpuSample {
+                elapsed: i,
+                gpu_temp: Some(70 + (i as i32) / 10),
+                gpu_busy: Some(90.0 + (i % 5) as f32),
+            })
+            .collect();
+        let p = crate::theme::palette(false);
+        let data = encode_gpu_png(&samples, 60, &p).unwrap();
+        assert_eq!(&data[0..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(u32::from_be_bytes(data[16..20].try_into().unwrap()), 1920);
+        assert_eq!(u32::from_be_bytes(data[20..24].try_into().unwrap()), 1080);
+        if std::env::var_os("STRIXFANS_KEEP_PNG").is_some() {
+            std::fs::write("/tmp/sf-gpu-bench.png", &data).unwrap();
         }
     }
 

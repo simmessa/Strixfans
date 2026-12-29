@@ -12,7 +12,7 @@ use egui::{Color32, Id, Rect, Sense, Stroke, Ui, Vec2};
 
 use crate::autostart;
 use crate::backend::{Backend, Snapshot, FAN_NAMES, LEVEL_PCT, MODES, POWER_MODES};
-use crate::bench::{self, BenchRun, DURATIONS};
+use crate::bench::{self, BenchRun, GpuBenchRun, DURATIONS};
 use crate::profile::{self, FanProfile, Profile};
 use crate::theme::{self, Palette};
 
@@ -55,7 +55,9 @@ pub struct MyApp {
     curves_loaded: [bool; 3],
     show_bench: bool,
     bench_dur_idx: usize,
+    bench_gpu: bool,
     bench: Option<BenchRun>,
+    gpu_bench: Option<GpuBenchRun>,
     /// last power mode pushed to the tray icon
     last_tray_mode: String,
 }
@@ -235,7 +237,9 @@ impl MyApp {
             curves_loaded: [false; 3],
             show_bench: false,
             bench_dur_idx: 1,
+            bench_gpu: false,
             bench: None,
+            gpu_bench: None,
             last_tray_mode: String::new(),
         }
     }
@@ -243,6 +247,36 @@ impl MyApp {
     fn set_status(&mut self, msg: impl Into<String>, err: bool) {
         self.status = msg.into();
         self.status_err = err;
+    }
+
+    fn stop_active_benchmarks(&self) {
+        if let Some(run) = &self.bench {
+            run.stop();
+        }
+        if let Some(run) = &self.gpu_bench {
+            run.stop();
+        }
+    }
+
+    fn bench_mode_selector(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.horizontal(|ui| {
+            for (label, gpu) in [("CPU", false), ("GPU", true)] {
+                let selected = self.bench_gpu == gpu;
+                let button = egui::Button::new(
+                    egui::RichText::new(label)
+                        .size(11.0)
+                        .strong()
+                        .color(if selected { p.on_accent } else { p.text }),
+                )
+                .fill(if selected { p.accent } else { p.panel2 })
+                .corner_radius(egui::Rounding::same(8))
+                .small();
+                if ui.add(button).clicked() && self.bench_gpu != gpu {
+                    self.stop_active_benchmarks();
+                    self.bench_gpu = gpu;
+                }
+            }
+        });
     }
 
     fn poll(&mut self) {
@@ -294,6 +328,14 @@ impl MyApp {
     /// Default benchmark filename stem: power mode plus local date/time in
     /// yyyy-mm-dd_hh:mm format (colons are valid in Linux filenames).
     fn benchmark_file_stem(&self) -> String {
+        self.benchmark_file_stem_for(false)
+    }
+
+    fn gpu_benchmark_file_stem(&self) -> String {
+        self.benchmark_file_stem_for(true)
+    }
+
+    fn benchmark_file_stem_for(&self, gpu: bool) -> String {
         let power = self
             .snap
             .as_ref()
@@ -308,8 +350,14 @@ impl MyApp {
         unsafe {
             libc::localtime_r(&now, &mut tm);
         }
+        let prefix = if gpu {
+            "strix-fans-gpu-benchmark"
+        } else {
+            "strix-fans-benchmark"
+        };
         format!(
-            "strix-fans-benchmark-{}-{:04}-{:02}-{:02}_{:02}:{:02}",
+            "{}-{}-{:04}-{:02}-{:02}_{:02}:{:02}",
+            prefix,
             power,
             tm.tm_year + 1900,
             tm.tm_mon + 1,
@@ -401,6 +449,11 @@ impl eframe::App for MyApp {
             }
         }
         if let Some(r) = &mut self.bench {
+            if r.finished() {
+                r.join();
+            }
+        }
+        if let Some(r) = &mut self.gpu_bench {
             if r.finished() {
                 r.join();
             }
@@ -766,6 +819,14 @@ impl MyApp {
     /// Heat-soak benchmark view: duration + start/stop, live temperature
     /// graph, stats and PNG export.
     fn bench_view(&mut self, ui: &mut Ui, p: &Palette) {
+        if self.bench_gpu {
+            self.gpu_bench_view(ui, p);
+        } else {
+            self.cpu_bench_view(ui, p);
+        }
+    }
+
+    fn cpu_bench_view(&mut self, ui: &mut Ui, p: &Palette) {
         let running = self
             .bench
             .as_ref()
@@ -825,6 +886,7 @@ impl MyApp {
                     )
                     .clicked()
                 {
+                    self.stop_active_benchmarks();
                     self.bench = Some(BenchRun::start(
                         Duration::from_secs(DURATIONS[self.bench_dur_idx]),
                         None,
@@ -852,6 +914,8 @@ impl MyApp {
                 if let Some(i) = clicked {
                     self.bench_dur_idx = i;
                 }
+                ui.add_space(10.0);
+                self.bench_mode_selector(ui, p);
             });
         });
         ui.add_space(10.0);
@@ -1263,6 +1327,446 @@ impl MyApp {
                 f.show(ui, |ui| {
                     ui.label(egui::RichText::new(k).size(10.0).color(p.faint));
                     ui.label(egui::RichText::new(v).size(17.0).strong().color(p.text));
+                });
+                ui.add_space(10.0);
+            }
+        });
+    }
+
+    /// GPU heat-soak benchmark view with temperature and utilization series.
+    fn gpu_bench_view(&mut self, ui: &mut Ui, p: &Palette) {
+        let running = self
+            .gpu_bench
+            .as_ref()
+            .map(|r| !r.finished())
+            .unwrap_or(false);
+        let samples = self
+            .gpu_bench
+            .as_ref()
+            .map(|r| r.samples())
+            .unwrap_or_default();
+
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new("GPU benchmark")
+                        .size(18.0)
+                        .strong()
+                        .color(p.text),
+                );
+                let sub = if running {
+                    "Running — loading the GPU…"
+                } else if samples.is_empty() {
+                    "Heat-soak test: load the GPU, record temperature and utilization."
+                } else {
+                    "Last run — export the graph or start a new one."
+                };
+                ui.label(egui::RichText::new(sub).size(12.0).color(p.faint));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if running {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Stop")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(p.amber),
+                            )
+                            .fill(p.panel2)
+                            .corner_radius(egui::Rounding::same(8))
+                            .small(),
+                        )
+                        .clicked()
+                    {
+                        if let Some(run) = &self.gpu_bench {
+                            run.stop();
+                        }
+                    }
+                } else if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Start GPU benchmark")
+                                .size(12.0)
+                                .strong()
+                                .color(p.on_accent),
+                        )
+                        .fill(p.accent)
+                        .corner_radius(egui::Rounding::same(8))
+                        .small(),
+                    )
+                    .clicked()
+                {
+                    self.stop_active_benchmarks();
+                    self.set_status("starting GPU benchmark…", false);
+                    match GpuBenchRun::start(Duration::from_secs(DURATIONS[self.bench_dur_idx])) {
+                        Ok(run) => self.gpu_bench = Some(run),
+                        Err(e) => {
+                            crate::log_error(&e);
+                            self.set_status(e, true);
+                        }
+                    }
+                }
+                ui.add_space(10.0);
+                let mut clicked = None;
+                ui.horizontal(|ui| {
+                    for (i, d) in DURATIONS.iter().enumerate() {
+                        let selected = i == self.bench_dur_idx;
+                        let button = egui::Button::new(
+                            egui::RichText::new(format!("{}s", d))
+                                .size(12.0)
+                                .color(if selected { p.text } else { p.faint }),
+                        )
+                        .fill(if selected { p.panel } else { p.panel2 })
+                        .corner_radius(egui::Rounding::same(8))
+                        .small();
+                        let button = if running { button.sense(Sense::hover()) } else { button };
+                        if ui.add(button).clicked() {
+                            clicked = Some(i);
+                        }
+                    }
+                });
+                if let Some(i) = clicked {
+                    self.bench_dur_idx = i;
+                }
+                ui.add_space(10.0);
+                self.bench_mode_selector(ui, p);
+            });
+        });
+        ui.add_space(10.0);
+
+        let frame = egui::Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(egui::Rounding::same(14))
+            .inner_margin(12.0);
+        frame.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "GPU benchmark made with Strix Fans version v{}",
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .size(11.0)
+                    .color(p.faint),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if running {
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(16.0, 10.0), Sense::hover());
+                        ui.painter().circle_filled(rect.center(), 4.0, p.amber);
+                        ui.label(egui::RichText::new("recording").size(11.0).color(p.amber));
+                        ui.add_space(8.0);
+                    }
+                    let mut image_button = egui::Button::new(
+                        egui::RichText::new("Save image").size(11.0).color(p.text),
+                    )
+                    .fill(p.panel2)
+                    .corner_radius(egui::Rounding::same(8))
+                    .small();
+                    if samples.is_empty() {
+                        image_button = image_button.sense(Sense::hover());
+                    }
+                    if ui.add(image_button).clicked() && !samples.is_empty() {
+                        let name = format!("{}.png", self.gpu_benchmark_file_stem());
+                        match rfd::FileDialog::new()
+                            .set_file_name(name)
+                            .add_filter("PNG image", &["png"])
+                            .save_file()
+                        {
+                            Some(path) => match bench::save_gpu_png_to(
+                                &samples,
+                                DURATIONS[self.bench_dur_idx],
+                                p,
+                                &path,
+                            ) {
+                                Ok(()) => self.set_status(format!("saved {}", path.display()), false),
+                                Err(e) => self.set_status(e, true),
+                            },
+                            None => self.set_status("save cancelled".to_string(), false),
+                        }
+                    }
+                    ui.add_space(8.0);
+                    let mut html_button = egui::Button::new(
+                        egui::RichText::new("Save HTML").size(11.0).color(p.text),
+                    )
+                    .fill(p.panel2)
+                    .corner_radius(egui::Rounding::same(8))
+                    .small();
+                    if samples.is_empty() {
+                        html_button = html_button.sense(Sense::hover());
+                    }
+                    if ui.add(html_button).clicked() && !samples.is_empty() {
+                        let name = format!("{}.html", self.gpu_benchmark_file_stem());
+                        match rfd::FileDialog::new()
+                            .set_file_name(name)
+                            .add_filter("HTML", &["html"])
+                            .save_file()
+                        {
+                            Some(path) => match bench::save_gpu_html_to(
+                                &samples,
+                                DURATIONS[self.bench_dur_idx],
+                                p,
+                                &path,
+                            ) {
+                                Ok(()) => self.set_status(format!("saved {}", path.display()), false),
+                                Err(e) => self.set_status(e, true),
+                            },
+                            None => self.set_status("save cancelled".to_string(), false),
+                        }
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    p.accent,
+                    egui::RichText::new("GPU temp °C").size(10.0),
+                );
+                ui.colored_label(
+                    p.green,
+                    egui::RichText::new("GPU busy %").size(10.0),
+                );
+            });
+            ui.add_space(6.0);
+
+            let height = ui.available_height().max(160.0);
+            let (rect, _) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), height),
+                Sense::hover(),
+            );
+            let left = rect.left() + 44.0;
+            let right = rect.right() - 70.0;
+            let top = rect.top() + 10.0;
+            let bottom = rect.bottom() - 24.0;
+            let duration = DURATIONS[self.bench_dur_idx].max(1) as f32;
+            if samples.len() < 2 {
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    if running { "waiting for samples…" } else { "No run yet." },
+                    egui::FontId::proportional(12.0),
+                    p.faint,
+                );
+            } else {
+                let temps: Vec<i32> = samples.iter().filter_map(|s| s.gpu_temp).collect();
+                let (tmin, tmax) = temps
+                    .iter()
+                    .min()
+                    .zip(temps.iter().max())
+                    .map(|(a, b)| (*a, *b))
+                    .unwrap_or((40, 100));
+                let y_lo = (tmin - 5).max(0);
+                let y_hi = (tmax + 5).max(y_lo + 10);
+                let x_of = |elapsed: u64| {
+                    left + (right - left) * (elapsed as f32 / duration).min(1.0)
+                };
+                let y_temp = |temp: i32| {
+                    bottom
+                        - (bottom - top)
+                            * ((temp - y_lo) as f32 / (y_hi - y_lo) as f32)
+                };
+                let y_busy = |busy: f32| {
+                    bottom - (bottom - top) * (busy / 100.0).clamp(0.0, 1.0)
+                };
+                for i in 0..=4 {
+                    let y = top + (bottom - top) * i as f32 / 4.0;
+                    ui.painter().line(
+                        vec![egui::pos2(left, y), egui::pos2(right, y)],
+                        Stroke::new(1.0, p.border),
+                    );
+                    let temp = y_hi - (y_hi - y_lo) * i / 4;
+                    ui.painter().text(
+                        egui::pos2(left - 6.0, y),
+                        egui::Align2::RIGHT_CENTER,
+                        format!("{}°", temp),
+                        egui::FontId::proportional(10.0),
+                        p.faint,
+                    );
+                    let busy = 100.0 * (4 - i) as f32 / 4.0;
+                    ui.painter().text(
+                        egui::pos2(right + 6.0, y),
+                        egui::Align2::LEFT_CENTER,
+                        format!("{:.0}%", busy),
+                        egui::FontId::proportional(10.0),
+                        p.faint,
+                    );
+                }
+                for i in 0..=4 {
+                    let elapsed = duration * i as f32 / 4.0;
+                    let x = left + (right - left) * i as f32 / 4.0;
+                    ui.painter().line(
+                        vec![egui::pos2(x, top), egui::pos2(x, bottom)],
+                        Stroke::new(1.0, p.border),
+                    );
+                    ui.painter().text(
+                        egui::pos2(x, bottom + 10.0),
+                        egui::Align2::CENTER_TOP,
+                        format!("{}s", elapsed.round() as i32),
+                        egui::FontId::proportional(10.0),
+                        p.faint,
+                    );
+                }
+                for pair in samples.windows(2) {
+                    if let (Some(a), Some(b)) = (pair[0].gpu_busy, pair[1].gpu_busy) {
+                        ui.painter().line(
+                            vec![
+                                egui::pos2(x_of(pair[0].elapsed), y_busy(a)),
+                                egui::pos2(x_of(pair[1].elapsed), y_busy(b)),
+                            ],
+                            Stroke::new(2.0, p.green),
+                        );
+                    }
+                    if let (Some(a), Some(b)) = (pair[0].gpu_temp, pair[1].gpu_temp) {
+                        ui.painter().line(
+                            vec![
+                                egui::pos2(x_of(pair[0].elapsed), y_temp(a)),
+                                egui::pos2(x_of(pair[1].elapsed), y_temp(b)),
+                            ],
+                            Stroke::new(2.0, p.accent),
+                        );
+                    }
+                }
+                if let Some(last) = samples.last() {
+                    if let Some(temp) = last.gpu_temp {
+                        ui.painter().circle_filled(
+                            egui::pos2(x_of(last.elapsed), y_temp(temp)),
+                            4.0,
+                            p.accent,
+                        );
+                    }
+                    if let Some(busy) = last.gpu_busy {
+                        ui.painter().circle_filled(
+                            egui::pos2(x_of(last.elapsed), y_busy(busy)),
+                            4.0,
+                            p.green,
+                        );
+                    }
+                }
+
+                if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
+                    if rect.contains(pointer) {
+                        struct HP {
+                            pos: egui::Pos2,
+                            value: f32,
+                            elapsed: u64,
+                        }
+                        let mut series: Vec<(String, String, Vec<HP>)> = Vec::new();
+                        series.push((
+                            "GPU temperature".into(),
+                            "°C".into(),
+                            samples
+                                .iter()
+                                .filter_map(|s| {
+                                    s.gpu_temp.map(|temp| HP {
+                                        pos: egui::pos2(x_of(s.elapsed), y_temp(temp)),
+                                        value: temp as f32,
+                                        elapsed: s.elapsed,
+                                    })
+                                })
+                                .collect(),
+                        ));
+                        series.push((
+                            "GPU utilization".into(),
+                            "%".into(),
+                            samples
+                                .iter()
+                                .filter_map(|s| {
+                                    s.gpu_busy.map(|busy| HP {
+                                        pos: egui::pos2(x_of(s.elapsed), y_busy(busy)),
+                                        value: busy,
+                                        elapsed: s.elapsed,
+                                    })
+                                })
+                                .collect(),
+                        ));
+                        let mut best: Option<(f32, usize, usize)> = None;
+                        for (series_index, (_, _, points)) in series.iter().enumerate() {
+                            for (point_index, pair) in points.windows(2).enumerate() {
+                                if pair[1].elapsed != pair[0].elapsed + 1 {
+                                    continue;
+                                }
+                                let distance =
+                                    point_segment_distance(pointer, pair[0].pos, pair[1].pos);
+                                if distance <= 8.0
+                                    && best.map(|(best_distance, _, _)| distance < best_distance).unwrap_or(true)
+                                {
+                                    let nearest = if (pointer.x - pair[0].pos.x).abs()
+                                        <= (pointer.x - pair[1].pos.x).abs()
+                                    {
+                                        point_index
+                                    } else {
+                                        point_index + 1
+                                    };
+                                    best = Some((distance, series_index, nearest));
+                                }
+                            }
+                        }
+                        if let Some((_, series_index, point_index)) = best {
+                            let (name, unit, points) = &series[series_index];
+                            let point = &points[point_index];
+                            let value = if unit == "°C" {
+                                format!("{:.0}", point.value)
+                            } else {
+                                format!("{:.1}", point.value)
+                            };
+                            let text = format!(
+                                "{} · {}s\n{} {}",
+                                name, point.elapsed, value, unit
+                            );
+                            egui::Area::new(egui::Id::new("gpu-bench-hover"))
+                                .order(egui::Order::Tooltip)
+                                .fixed_pos(pointer + egui::vec2(14.0, 14.0))
+                                .show(ui.ctx(), |ui| {
+                                    ui.label(
+                                        egui::RichText::new(text).size(12.0).color(p.text),
+                                    );
+                                });
+                        }
+                    }
+                }
+            }
+        });
+        ui.add_space(10.0);
+
+        let fmt = |seconds: u64| format!("{}:{:02}", seconds / 60, seconds % 60);
+        let temps: Vec<i32> = samples.iter().filter_map(|s| s.gpu_temp).collect();
+        let (current, max, average) = if temps.is_empty() {
+            ("—".to_string(), "—".to_string(), "—".to_string())
+        } else {
+            (
+                format!("{} °C", temps[temps.len() - 1]),
+                format!("{} °C", temps.iter().max().unwrap()),
+                format!("{} °C", temps.iter().sum::<i32>() / temps.len() as i32),
+            )
+        };
+        let busy = samples
+            .last()
+            .and_then(|sample| sample.gpu_busy)
+            .map(|value| format!("{:.0} %", value))
+            .unwrap_or_else(|| "—".to_string());
+        let elapsed = self
+            .gpu_bench
+            .as_ref()
+            .map(|run| fmt(run.elapsed().min(run.duration).as_secs()))
+            .unwrap_or_else(|| format!("0:00 / {}", fmt(DURATIONS[self.bench_dur_idx])));
+        let stats = [
+            ("GPU CURRENT", current),
+            ("GPU MAX", max),
+            ("GPU AVERAGE", average),
+            ("GPU BUSY", busy),
+            ("ELAPSED", elapsed),
+        ];
+        ui.horizontal(|ui| {
+            for (key, value) in stats {
+                let stats_frame = egui::Frame::new()
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(egui::Rounding::same(12))
+                    .inner_margin(egui::Margin::same(10));
+                stats_frame.show(ui, |ui| {
+                    ui.label(egui::RichText::new(key).size(10.0).color(p.faint));
+                    ui.label(egui::RichText::new(value).size(17.0).strong().color(p.text));
                 });
                 ui.add_space(10.0);
             }
