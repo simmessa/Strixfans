@@ -716,13 +716,13 @@ function dist(x,y,s){const dx=s.x2-s.x1,dy=s.y2-s.y1;const l2=dx*dx+dy*dy;
  let t=l2?((x-s.x1)*dx+(y-s.y1)*dy)/l2:0;t=Math.max(0,Math.min(1,t));
  const px=s.x1+t*dx,py=s.y1+t*dy;return Math.hypot(x-px,y-py);}
 svg.addEventListener('mousemove',e=>{const r=svg.getBoundingClientRect();
- const x=(e.clientX-r.left)*W/r.width,y=(e.clientY-r.topY)*H/r.height;let best=null;
+ const x=(e.clientX-r.left)*W/r.width,y=(e.clientY-r.top)*H/r.height;let best=null;
  for(const s of segments){const d=dist(x,y,s);if(d<=8&&(!best||d<best.d))best={d,s};}
  if(best){const s=best.s;const first=Math.abs(x-s.x1)<=Math.abs(x-s.x2);
   const t=first?s.t1:s.t2,v=first?s.v1:s.v2;
   tip.innerHTML='<b>'+s.name+'</b><br>'+t+'s · '+v+(s.unit?' '+s.unit:'');
   tip.style.display='block';tip.style.left=(e.clientX-r.left+14)+'px';
-  tip.style.topY=(e.clientY-r.topY+14)+'px';
+  tip.style.top=(e.clientY-r.top+14)+'px';
  }else tip.style.display='none';});
 svg.addEventListener('mouseleave',()=>tip.style.display='none');
 </script></body></html>"##;
@@ -831,6 +831,10 @@ mod tests {
         assert!(html.contains("System fan"));
         assert!(html.contains("Load"));
         assert!(html.contains("const SAMPLES="));
+        assert!(html.contains("r.top"));
+        assert!(html.contains("tip.style.top="));
+        assert!(!html.contains("r.topY"));
+        assert!(!html.contains("style.topY"));
         if std::env::var_os("STRIXFANS_KEEP_HTML").is_some() {
             std::fs::write("/tmp/sf-bench-hover.html", &html).unwrap();
         }
