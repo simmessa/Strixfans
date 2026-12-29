@@ -271,6 +271,8 @@ fn glyph(c: char) -> Option<[u8; 7]> {
         '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
         '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
         'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'y' => [0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E],
         'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
         'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
         'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
@@ -343,6 +345,25 @@ impl Canvas {
                 err += dx;
                 y += sy;
             }
+        }
+    }
+
+    fn dashed_line(&mut self, x0: i64, y0: i64, x1: i64, y1: i64, c: [u8; 4]) {
+        let len = (((x1 - x0) as f64).powi(2) + ((y1 - y0) as f64).powi(2)).sqrt();
+        let n = (len / 8.0).ceil() as i64;
+        if n == 0 {
+            return;
+        }
+        for k in (0..n).step_by(2) {
+            let t0 = k as f64 / n as f64;
+            let t1 = ((k + 1) as f64 / n as f64).min(1.0);
+            self.line(
+                x0 + ((x1 - x0) as f64 * t0) as i64,
+                y0 + ((y1 - y0) as f64 * t0) as i64,
+                x0 + ((x1 - x0) as f64 * t1) as i64,
+                y0 + ((y1 - y0) as f64 * t1) as i64,
+                c,
+            );
         }
     }
 
@@ -426,7 +447,7 @@ pub fn encode(
         ("GPU", gpu),
         ("fan1", fans[0]),
         ("fan2", fans[1]),
-        ("fan3", fans[2]),
+        ("System fan", fans[2]),
         ("load", green),
     ];
     let mut lx = left;
@@ -484,10 +505,10 @@ pub fn encode(
         cv.text(x - 10, bottom + 12, &label, text, 2);
     }
 
-    // fan RPM curves
+    // fan RPM curves, dashed
     for fan in 0..3 {
         for pair in samples.windows(2) {
-            cv.line(
+            cv.dashed_line(
                 x_of(pair[0].elapsed),
                 y_fan(pair[0].fan_rpm[fan]),
                 x_of(pair[1].elapsed),

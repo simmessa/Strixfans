@@ -892,7 +892,7 @@ impl MyApp {
                 for i in 0..3 {
                     ui.colored_label(
                         rgb32(bench::FAN_RGB[i]),
-                        egui::RichText::new(format!("Fan {} RPM", i + 1)).size(10.0),
+                        egui::RichText::new(format!("{} RPM", FAN_NAMES[i])).size(10.0),
                     );
                 }
                 ui.colored_label(p.green, egui::RichText::new("load").size(10.0));
@@ -983,16 +983,16 @@ impl MyApp {
                         p.faint,
                     );
                 }
-                // three fan RPM lines
+                // three fan RPM lines, dashed to distinguish them from
+                // the solid temperature and load curves
                 for fan in 0..3 {
                     let colour = rgb32(bench::FAN_RGB[fan]);
                     for pair in samples.windows(2) {
-                        ui.painter().line(
-                            vec![
-                                egui::pos2(x_of(pair[0].elapsed), y_fan(pair[0].fan_rpm[fan])),
-                                egui::pos2(x_of(pair[1].elapsed), y_fan(pair[1].fan_rpm[fan])),
-                            ],
-                            Stroke::new(1.6, colour),
+                        dashed(
+                            ui,
+                            egui::pos2(x_of(pair[0].elapsed), y_fan(pair[0].fan_rpm[fan])),
+                            egui::pos2(x_of(pair[1].elapsed), y_fan(pair[1].fan_rpm[fan])),
+                            colour,
                         );
                     }
                 }

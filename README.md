@@ -68,8 +68,9 @@ logical core (fixed integer/float kernel, so runs are reproducible) keeps
 the CPU at 100% load for 30/60/120 s while a sampler records CPU and GPU
 temperature, all three fan RPMs and the 1-minute system load at 1 Hz.
 The view shows the live graph with every series labelled: CPU/GPU
-temperature on the left °C axis, fan RPM on the right axis and load on the
-far-right axis — plus Current/Max/Average/Load/Elapsed stats. **Save image** opens a file dialog and writes the graph as
+temperature on the left °C axis, the three fan RPM lines (CPU fan 1, CPU
+fan 2, System fan) dashed on the right axis and load on the far-right axis
+— plus Current/Max/Average/Load/Elapsed stats. **Save image** opens a file dialog and writes the graph as
 a PNG (built-in dependency-free encoder) with the default name
 `strix-fans-benchmark-<timestamp>.png`. The load only reads sysfs, so no
 elevation is involved.
