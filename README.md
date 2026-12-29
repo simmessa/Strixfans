@@ -1,5 +1,7 @@
 # Strix Fans
 
+<img src="assets/Screenshot_20261229_092717.png" alt="Strix Fans fan curve controls" width="50%">
+
 Fan, curve and power-mode control for the **ec_su_axb35** embedded controller
 (Strix Halo boards: GMKtec EVO-X2, Bosgame M5, FEVM FA-EX9, Peladn YO1, NIMO AI
 MiniPC, Corsair AI Workstation 300).
@@ -63,7 +65,7 @@ one.
 
 ## Benchmark
 
-![Strix Fans benchmark view](assets/Screenshot_20261229_092601.png)
+<img src="assets/Screenshot_20261229_092601.png" alt="Strix Fans benchmark view" width="50%">
 
 The **Benchmark** tab runs a heat-soak test: one deterministic worker per
 logical core (fixed integer/float kernel, so runs are reproducible) keeps
