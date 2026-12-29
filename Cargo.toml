@@ -1,6 +1,6 @@
 [package]
 name = "strix-fans"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "Fan, curve and power-mode control for the ec_su_axb35 EC (Strix Halo)"
 license = "MIT"
