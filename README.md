@@ -14,8 +14,10 @@ fixed/auto views).
 
 ## Features
 
-- **Fan views** — Auto (EC-controlled), Fixed (0–100% duty steps), Curve
-  (draggable 5-point ramp-up/ramp-down thresholds with hysteresis bands)
+- **Fan views** — all three fans are shown together in driver order
+  (CPU fan 1, CPU fan 2, System fan), each with Auto (EC-controlled),
+  Fixed (0–100% duty steps) and Curve (draggable 5-point ramp-up/ramp-down
+  thresholds with hysteresis bands), so no sidebar switching is needed
 - **Power modes** — Quiet / Balanced / Performance (`apu/power_mode`)
 - **Profiles** — save/load all curves + power mode as JSON
   (`~/.config/strix-fans/<name>.json`)

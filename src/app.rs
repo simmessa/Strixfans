@@ -50,9 +50,9 @@ pub struct MyApp {
     autostart_on: bool,
     /// locally edited curves for the selected fan, synced from sysfs when
     /// no debounced write is pending
-    up: Vec<i32>,
-    down: Vec<i32>,
-    curves_for: Option<usize>,
+    ups: [Vec<i32>; 3],
+    downs: [Vec<i32>; 3],
+    curves_loaded: [bool; 3],
     show_bench: bool,
     bench_dur_idx: usize,
     bench: Option<BenchRun>,
@@ -212,9 +212,17 @@ impl MyApp {
             status_err: false,
             profile_name: "profile".into(),
             autostart_on: autostart::is_installed(&home),
-            up: vec![60, 70, 83, 95, 97],
-            down: vec![40, 50, 80, 94, 96],
-            curves_for: None,
+            ups: [
+                vec![60, 70, 83, 95, 97],
+                vec![60, 70, 83, 95, 97],
+                vec![20, 60, 83, 95, 97],
+            ],
+            downs: [
+                vec![40, 50, 80, 94, 96],
+                vec![40, 50, 80, 94, 96],
+                vec![0, 50, 80, 94, 96],
+            ],
+            curves_loaded: [false; 3],
             show_bench: false,
             bench_dur_idx: 1,
             bench: None,
@@ -254,22 +262,23 @@ impl MyApp {
                 self.gpu_hist.pop_front();
             }
         }
-        if self.curves_for != Some(self.sel) && !self.backend.has_pending(self.sel) {
-            self.load_curves();
+        for f in 0..3 {
+            if !self.curves_loaded[f] && !self.backend.has_pending(f) {
+                self.load_curves_for(f);
+            }
         }
     }
 
-    fn load_curves(&mut self) {
-        let f = self.sel;
-        self.up = self
+    fn load_curves_for(&mut self, f: usize) {
+        self.ups[f] = self
             .backend
             .read_curve(f, "rampup")
-            .unwrap_or(vec![60, 70, 83, 95, 97]);
-        self.down = self
+            .unwrap_or_else(|_| self.ups[f].clone());
+        self.downs[f] = self
             .backend
             .read_curve(f, "rampdown")
-            .unwrap_or(vec![40, 50, 80, 94, 96]);
-        self.curves_for = Some(f);
+            .unwrap_or_else(|_| self.downs[f].clone());
+        self.curves_loaded[f] = true;
     }
 
     fn profile_path(&self) -> PathBuf {
@@ -284,11 +293,11 @@ impl MyApp {
             let up = self
                 .backend
                 .read_curve(f, "rampup")
-                .unwrap_or_else(|_| self.up.clone());
+                .unwrap_or_else(|_| self.ups[f].clone());
             let down = self
                 .backend
                 .read_curve(f, "rampdown")
-                .unwrap_or_else(|_| self.down.clone());
+                .unwrap_or_else(|_| self.downs[f].clone());
             fans.push(FanProfile { rampup: up, rampdown: down });
         }
         let power = self.snap.as_ref().map(|s| s.power.clone()).unwrap_or_default();
@@ -316,7 +325,7 @@ impl MyApp {
         if !p.power.is_empty() {
             let _ = self.backend.set_power_mode(&p.power);
         }
-        self.curves_for = None;
+        self.curves_loaded = [false; 3];
         self.poll();
         self.set_status(format!("loaded {}", path.display()), false);
     }
@@ -328,7 +337,7 @@ impl MyApp {
             let _ = self.backend.set_curve(f, "rampup", &up[f], 0);
             let _ = self.backend.set_curve(f, "rampdown", &down[f], 0);
         }
-        self.curves_for = None;
+        self.curves_loaded = [false; 3];
         self.poll();
         self.set_status("restored driver default curves", false);
     }
@@ -653,55 +662,67 @@ impl MyApp {
         );
         if resp.clicked() {
             self.sel = i;
-            self.curves_for = None;
             self.poll();
         }
     }
 
     fn center(&mut self, ui: &mut Ui, p: &Palette) {
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(FAN_NAMES[self.sel])
-                    .size(18.0)
-                    .strong()
-                    .color(p.text),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let cur = self
-                    .snap
-                    .as_ref()
-                    .map(|s| s.fans[self.sel].mode.clone())
-                    .unwrap_or_default();
-                for m in MODES.iter().rev() {
-                    let sel = cur == *m;
-                    let btn = egui::Button::new(
-                            egui::RichText::new(cap(m))
-                                .size(12.0)
-                                .color(if sel { p.on_accent } else { p.text }),
-                        )
-                        .fill(if sel { p.accent } else { p.panel2 })
-                        .corner_radius(egui::Rounding::same(6));
-                    if ui.add(btn).clicked() {
-                        if let Err(e) = self.backend.set_mode(self.sel, m) {
-                            self.set_status(format!("{}", e), true);
+        // all fans are configurable here, in driver order, without
+        // switching the sidebar selection
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for fan in 0..3 {
+                    let mode = self
+                        .snap
+                        .as_ref()
+                        .map(|s| s.fans[fan].mode.clone())
+                        .unwrap_or_default();
+                    let frame = egui::Frame::new()
+                        .fill(p.panel)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .corner_radius(egui::Rounding::same(14))
+                        .inner_margin(12.0);
+                    frame.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(FAN_NAMES[fan])
+                                    .size(18.0)
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    for m in MODES.iter().rev() {
+                                        let selected = mode == *m;
+                                        let btn = egui::Button::new(
+                                            egui::RichText::new(cap(m))
+                                                .size(12.0)
+                                                .color(if selected { p.on_accent } else { p.text }),
+                                        )
+                                        .fill(if selected { p.accent } else { p.panel2 })
+                                        .corner_radius(egui::Rounding::same(6));
+                                        if ui.add(btn).clicked() {
+                                            if let Err(e) = self.backend.set_mode(fan, m) {
+                                                self.set_status(format!("{}", e), true);
+                                            }
+                                            self.poll();
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(8.0);
+                        match mode.as_str() {
+                            "curve" => self.curve_view(ui, p, fan),
+                            "fixed" => self.fixed_view(ui, p, fan),
+                            _ => self.auto_view(ui, p, fan),
                         }
-                        self.poll();
-                    }
+                    });
+                    ui.add_space(10.0);
                 }
             });
-        });
-        ui.add_space(10.0);
-        let mode = self
-            .snap
-            .as_ref()
-            .map(|s| s.fans[self.sel].mode.clone())
-            .unwrap_or_default();
-        match mode.as_str() {
-            "curve" => self.curve_view(ui, p),
-            "fixed" => self.fixed_view(ui, p),
-            _ => self.auto_view(ui, p),
-        }
     }
 
     /// Heat-soak benchmark view: duration + start/stop, live temperature
@@ -1072,25 +1093,26 @@ impl MyApp {
         });
     }
 
-    fn auto_view(&mut self, ui: &mut Ui, p: &Palette) {
+    fn auto_view(&mut self, ui: &mut Ui, p: &Palette, fan: usize) {
         ui.label(
-            egui::RichText::new(
-                "The EC firmware controls this fan automatically.\n\
+            egui::RichText::new(format!(
+                "The EC firmware controls {} automatically.\n\
                  Switch to Fixed or Curve to take manual control.",
-            )
+                FAN_NAMES[fan]
+            ))
             .size(13.0)
             .color(p.faint),
         );
     }
 
-    fn fixed_view(&mut self, ui: &mut Ui, p: &Palette) {
+    fn fixed_view(&mut self, ui: &mut Ui, p: &Palette, fan: usize) {
         ui.label(
             egui::RichText::new("Manual duty cycle")
                 .size(13.0)
                 .color(p.faint),
         );
         ui.add_space(18.0);
-        let level = self.snap.as_ref().map(|s| s.fans[self.sel].level).unwrap_or(0);
+        let level = self.snap.as_ref().map(|s| s.fans[fan].level).unwrap_or(0);
         ui.horizontal(|ui| {
             for i in 0..6 {
                 let sel = level == i as i32;
@@ -1102,7 +1124,7 @@ impl MyApp {
                 .fill(if sel { p.accent } else { p.panel2 })
                 .corner_radius(egui::Rounding::same(6));
                 if ui.add(btn).clicked() {
-                    if let Err(e) = self.backend.set_level(self.sel, i as i32) {
+                    if let Err(e) = self.backend.set_level(fan, i as i32) {
                         self.set_status(format!("{}", e), true);
                     }
                     self.poll();
@@ -1114,8 +1136,8 @@ impl MyApp {
         });
     }
 
-    /// Draggable ramp-up / ramp-down curve editor.
-    fn curve_view(&mut self, ui: &mut Ui, p: &Palette) {
+    /// Draggable ramp-up / ramp-down curve editor for one fan.
+    fn curve_view(&mut self, ui: &mut Ui, p: &Palette, fan: usize) {
         ui.horizontal(|ui| {
             let faint = |t: &str| egui::RichText::new(t).size(11.0).color(p.faint);
             ui.colored_label(p.accent, "—");
@@ -1127,14 +1149,18 @@ impl MyApp {
             ui.colored_label(p.amber, "|");
             ui.label(faint("current temp"));
         });
+        let up = self.ups[fan].clone();
+        let down = self.downs[fan].clone();
         let w = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 430.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 360.0), Sense::hover());
         let pad = 34.0;
         let plot = Rect::from_min_size(
             rect.min + Vec2::new(pad, 8.0),
             Vec2::new(rect.width() - 2.0 * pad, rect.height() - 2.0 * 8.0 - 18.0),
         );
-        let x_of = |t: i32| plot.left() + (t - TEMP_LO) as f32 / (TEMP_HI - TEMP_LO) as f32 * plot.width();
+        let x_of = |t: i32| {
+            plot.left() + (t - TEMP_LO) as f32 / (TEMP_HI - TEMP_LO) as f32 * plot.width()
+        };
         let y_of = |d: u32| plot.bottom() - d as f32 / 100.0 * plot.height();
         let t_of = |x: f32| {
             ((x - plot.left()) / plot.width() * (TEMP_HI - TEMP_LO) as f32 + TEMP_LO as f32)
@@ -1171,11 +1197,10 @@ impl MyApp {
             );
         }
 
-        // hysteresis bands: at level i+1 the fan holds duty between the
-        // ramp-down and ramp-up threshold for that step
+        // hysteresis bands
         for i in 0..5 {
-            let x0 = x_of(self.down[i].min(self.up[i]));
-            let x1 = x_of(self.up[i].max(self.down[i]));
+            let x0 = x_of(down[i].min(up[i]));
+            let x1 = x_of(up[i].max(down[i]));
             let y0 = y_of(LEVEL_PCT[i + 1]);
             let y1 = if i == 0 { y_of(0) } else { y_of(LEVEL_PCT[i]) };
             let r = Rect::from_two_pos(egui::pos2(x0, y0), egui::pos2(x1, y1));
@@ -1186,19 +1211,19 @@ impl MyApp {
         // ramp-down (dashed)
         let mut prev = egui::pos2(x_of(TEMP_LO), y_of(0));
         for i in 0..5 {
-            let pt = egui::pos2(x_of(self.down[i]), y_of(LEVEL_PCT[i + 1]));
+            let pt = egui::pos2(x_of(down[i]), y_of(LEVEL_PCT[i + 1]));
             dashed(ui, prev, pt, p.faint);
             prev = pt;
         }
         // ramp-up (solid)
         prev = egui::pos2(x_of(TEMP_LO), y_of(0));
         for i in 0..5 {
-            let pt = egui::pos2(x_of(self.up[i]), y_of(LEVEL_PCT[i + 1]));
+            let pt = egui::pos2(x_of(up[i]), y_of(LEVEL_PCT[i + 1]));
             ui.painter().line(vec![prev, pt], Stroke::new(2.0, p.accent));
             prev = pt;
         }
 
-        // current temperature marker
+        // current CPU temperature marker
         if let Some(s) = &self.snap {
             let t = s.temp.clamp(TEMP_LO, TEMP_HI);
             let x = x_of(t);
@@ -1212,43 +1237,38 @@ impl MyApp {
         let mut edited_up = false;
         let mut edited_down = false;
         for i in 0..5 {
-            let pu = egui::pos2(x_of(self.up[i]), y_of(LEVEL_PCT[i + 1]));
+            let pu = egui::pos2(x_of(up[i]), y_of(LEVEL_PCT[i + 1]));
             let ru = ui.interact(
                 Rect::from_center_size(pu, egui::vec2(16.0, 16.0)),
-                Id::new(("up", self.sel, i)),
+                Id::new(("up", fan, i)),
                 Sense::drag(),
             );
             if ru.dragged() {
                 if let Some(ptr) = ui.input(|i| i.pointer.interact_pos()) {
-                    let mut v = self.up.clone();
-                    v[i] = t_of(ptr.x);
-                    self.up = v;
+                    self.ups[fan][i] = t_of(ptr.x);
                     edited_up = true;
                 }
             }
-            let pd = egui::pos2(x_of(self.down[i]), y_of(LEVEL_PCT[i + 1]));
+            let pd = egui::pos2(x_of(down[i]), y_of(LEVEL_PCT[i + 1]));
             let rd = ui.interact(
                 Rect::from_center_size(pd, egui::vec2(14.0, 14.0)),
-                Id::new(("down", self.sel, i)),
+                Id::new(("down", fan, i)),
                 Sense::drag(),
             );
             if rd.dragged() {
                 if let Some(ptr) = ui.input(|i| i.pointer.interact_pos()) {
-                    let mut v = self.down.clone();
-                    v[i] = t_of(ptr.x);
-                    self.down = v;
+                    self.downs[fan][i] = t_of(ptr.x);
                     edited_down = true;
                 }
             }
-            ui.painter()
-                .circle_filled(pu, 4.5, p.accent);
+            ui.painter().circle_filled(pu, 4.5, p.accent);
             ui.painter().circle_filled(pd, 3.5, p.faint);
         }
         if edited_up {
-            self.backend.schedule_curve(self.sel, "rampup", &self.up);
+            self.backend.schedule_curve(fan, "rampup", &self.ups[fan]);
         }
         if edited_down {
-            self.backend.schedule_curve(self.sel, "rampdown", &self.down);
+            self.backend.schedule_curve(fan, "rampdown", &self.downs[fan]);
         }
 
         ui.label(
