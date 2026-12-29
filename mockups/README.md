@@ -65,3 +65,20 @@ duration (30/60/120 s) while recording CPU temperature at 1 Hz.
   session (no persistence planned yet)
 
 Renders: `benchmark-idle-{light,dark}.png`, `benchmark-running-{light,dark}.png`.
+
+## GPU benchmark view (planned)
+
+`gpu-benchmark.html` (`?theme=light|dark&state=idle|running`) — a companion
+GPU heat-soak benchmark with a CPU/GPU mode segment in the Benchmark header.
+
+- Fixed 30/60/120 s runs with Start GPU benchmark / Stop controls
+- Live graph with GPU temperature (°C) and GPU utilization (%) on separate
+  axes, sampled at 1 Hz while a deterministic GPU compute workload runs
+- Stats row: GPU Current / Max / Average / Busy / Elapsed
+- Save image and Save HTML buttons, matching the CPU benchmark exports
+- Idle state explains that results remain session-only
+- The mockup does not prescribe the GPU load engine; that technical choice
+  still needs approval before implementation
+
+Renders: `gpu-benchmark-idle-{light,dark}.png`,
+`gpu-benchmark-running-{light,dark}.png`.
