@@ -172,6 +172,16 @@ fn rgb32(rgb: [u8; 3]) -> Color32 {
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
 }
 
+fn point_segment_distance(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
+    let ab = b - a;
+    let len2 = ab.length_sq();
+    if len2 < 1e-6 {
+        return (p - a).length();
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    (p - (a + ab * t)).length()
+}
+
 fn mode_color(p: &Palette, mode: &str) -> (Color32, Color32) {
     match mode {
         "curve" => (p.accent, p.accent_soft),
@@ -876,6 +886,43 @@ impl MyApp {
                             None => self.set_status("save cancelled".to_string(), false),
                         }
                     }
+                    ui.add_space(8.0);
+                    let mut html_btn = egui::Button::new(
+                            egui::RichText::new("Save HTML").size(11.0).color(p.text),
+                        )
+                        .fill(p.panel2)
+                        .corner_radius(egui::Rounding::same(8))
+                        .small();
+                    if samples.is_empty() {
+                        html_btn = html_btn.sense(Sense::hover());
+                    }
+                    if ui.add(html_btn).clicked() && !samples.is_empty() {
+                        let name = format!(
+                            "strix-fans-benchmark-{}.html",
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0)
+                        );
+                        match rfd::FileDialog::new()
+                            .set_file_name(name)
+                            .add_filter("HTML", &["html"])
+                            .save_file()
+                        {
+                            Some(path) => match bench::save_html_to(
+                                &samples,
+                                DURATIONS[self.bench_dur_idx],
+                                p,
+                                &path,
+                            ) {
+                                Ok(()) => {
+                                    self.set_status(format!("saved {}", path.display()), false)
+                                }
+                                Err(e) => self.set_status(e, true),
+                            },
+                            None => self.set_status("save cancelled".to_string(), false),
+                        }
+                    }
                 });
             });
             ui.add_space(4.0);
@@ -1041,6 +1088,116 @@ impl MyApp {
                             4.0,
                             gpu_colour,
                         );
+                    }
+                }
+
+                // Hover near a line to see the actual sampled value.
+                if let Some(m) = ui.input(|i| i.pointer.hover_pos()) {
+                    if rect.contains(m) {
+                        struct HP {
+                            pos: egui::Pos2,
+                            value: f32,
+                            elapsed: u64,
+                        }
+                        let mut series: Vec<(String, String, Vec<HP>)> = Vec::new();
+                        series.push((
+                            "CPU temperature".into(),
+                            "°C".into(),
+                            samples
+                                .iter()
+                                .map(|s| HP {
+                                    pos: egui::pos2(x_of(s.elapsed), y_temp(s.cpu_temp)),
+                                    value: s.cpu_temp as f32,
+                                    elapsed: s.elapsed,
+                                })
+                                .collect(),
+                        ));
+                        series.push((
+                            "GPU temperature".into(),
+                            "°C".into(),
+                            samples
+                                .iter()
+                                .filter_map(|s| {
+                                    s.gpu_temp.map(|g| HP {
+                                        pos: egui::pos2(x_of(s.elapsed), y_temp(g)),
+                                        value: g as f32,
+                                        elapsed: s.elapsed,
+                                    })
+                                })
+                                .collect(),
+                        ));
+                        for fan in 0..3 {
+                            series.push((
+                                FAN_NAMES[fan].to_string(),
+                                "RPM".into(),
+                                samples
+                                    .iter()
+                                    .map(|s| HP {
+                                        pos: egui::pos2(
+                                            x_of(s.elapsed),
+                                            y_fan(s.fan_rpm[fan]),
+                                        ),
+                                        value: s.fan_rpm[fan] as f32,
+                                        elapsed: s.elapsed,
+                                    })
+                                    .collect(),
+                            ));
+                        }
+                        series.push((
+                            "System load".into(),
+                            String::new(),
+                            samples
+                                .iter()
+                                .map(|s| HP {
+                                    pos: egui::pos2(x_of(s.elapsed), y_load(s.load)),
+                                    value: s.load,
+                                    elapsed: s.elapsed,
+                                })
+                                .collect(),
+                        ));
+                        let mut best: Option<(f32, usize, usize)> = None;
+                        for (si, (_, _, pts)) in series.iter().enumerate() {
+                            for (pi, pair) in pts.windows(2).enumerate() {
+                                // do not connect across a GPU sensor gap
+                                if si == 1 && pair[1].elapsed != pair[0].elapsed + 1 {
+                                    continue;
+                                }
+                                let d = point_segment_distance(m, pair[0].pos, pair[1].pos);
+                                if d <= 8.0
+                                    && best.map(|(bd, _, _)| d < bd).unwrap_or(true)
+                                {
+                                    let nearest =
+                                        if (m.x - pair[0].pos.x).abs() <= (m.x - pair[1].pos.x).abs()
+                                        {
+                                            pi
+                                        } else {
+                                            pi + 1
+                                        };
+                                    best = Some((d, si, nearest));
+                                }
+                            }
+                        }
+                        if let Some((_, si, pi)) = best {
+                            let (name, unit, pts) = &series[si];
+                            let pt = &pts[pi];
+                            let value = if unit == "°C" || unit == "RPM" {
+                                format!("{:.0}", pt.value)
+                            } else {
+                                format!("{:.1}", pt.value)
+                            };
+                            let text = format!(
+                                "{} · {}s\n{} {}",
+                                name, pt.elapsed, value, unit
+                            );
+                            egui::Area::new(egui::Id::new("bench-hover"))
+                                .order(egui::Order::Tooltip)
+                                .fixed_pos(m + egui::vec2(14.0, 14.0))
+                                .show(ui.ctx(), |ui| {
+                                    ui.label(
+                                        egui::RichText::new(text).size(12.0).color(p.text),
+                                    );
+                                });
+                        }
                     }
                 }
             }

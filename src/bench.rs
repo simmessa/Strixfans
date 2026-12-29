@@ -613,6 +613,144 @@ pub fn save_png_to(
     Ok(())
 }
 
+// ------------------------------------------------------------------ HTML
+
+fn hex_color(c: egui::Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
+}
+
+fn hex_rgb(c: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
+}
+
+/// Self-contained HTML/SVG version of the benchmark graph. The embedded
+/// JavaScript draws the same axes and dashed fan lines and shows the
+/// underlying sample value when the pointer is near a line.
+pub fn encode_html(
+    samples: &[Sample],
+    duration_secs: u64,
+    p: &Palette,
+) -> Result<String, String> {
+    if samples.is_empty() {
+        return Err("no samples to save".into());
+    }
+    let data = samples
+        .iter()
+        .map(|s| {
+            let gpu = s
+                .gpu_temp
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into());
+            format!(
+                "{{t:{},cpu:{},gpu:{},load:{},fan:[{},{},{}]}}",
+                s.elapsed, s.cpu_temp, gpu, s.load, s.fan_rpm[0], s.fan_rpm[1], s.fan_rpm[2]
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let html = r##"<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Strix Fans benchmark</title>
+<style>
+ body{margin:0;background:__BG__;font-family:-apple-system,"Segoe UI",Inter,Arial,sans-serif}
+ #wrap{position:relative;width:960px;max-width:100%;margin:24px auto}
+ svg{width:100%;height:auto;display:block;background:__PANEL__;border:1px solid __GRID__;border-radius:14px}
+ #tip{display:none;position:absolute;pointer-events:none;background:__PANEL__;color:__TEXT__;
+      border:1px solid __GRID__;border-radius:8px;padding:6px 9px;font-size:12px;line-height:1.4;
+      box-shadow:0 2px 8px rgba(0,0,0,.18);white-space:nowrap}
+</style></head><body>
+<div id="wrap"><svg id="graph" viewBox="0 0 960 540"></svg><div id="tip"></div></div>
+<script>
+const SAMPLES=__SAMPLES__;
+const DURATION=__DURATION__;
+const C={bg:'__BG__',panel:'__PANEL__',grid:'__GRID__',text:'__TEXT__',faint:'__FAINT__',
+ accent:'__ACCENT__',green:'__GREEN__',gpu:'__GPU__',fans:__FANS__};
+const W=960,H=540,left=64,right=810,loadAxis=880,topY=64,bottomY=492;
+const svg=document.getElementById('graph'),tip=document.getElementById('tip');
+const NS='http://www.w3.org/2000/svg';
+function el(name,attrs,content){const e=document.createElementNS(NS,name);
+ for(const k in attrs)e.setAttribute(k,attrs[k]);if(content!=null)e.textContent=content;svg.appendChild(e);return e;}
+function line(x1,y1,x2,y2,color,width,dash){const a={x1,y1,x2,y2,stroke:color,'stroke-width':width};
+ if(dash)a['stroke-dasharray']=dash;el('line',a);}
+function label(x,y,s,color,size,anchor){el('text',{x,y,fill:color,'font-size':size,
+ 'font-family':'Arial,sans-serif','text-anchor':anchor||'start'},s);}
+const temps=[];for(const s of SAMPLES){temps.push(s.cpu);if(s.gpu!=null)temps.push(s.gpu);}
+const tMin=Math.min(...temps),tMax=Math.max(...temps);
+const yLo=Math.max(0,tMin-5),yHi=Math.max(tMax+5,yLo+10);
+let rpmMax=1000;for(const s of SAMPLES)for(const r of s.fan)rpmMax=Math.max(rpmMax,r*1.1);
+rpmMax=Math.ceil(rpmMax);let lMax=4;for(const s of SAMPLES)lMax=Math.max(lMax,s.load*1.25);
+lMax=Math.ceil(lMax);
+const xOf=t=>left+(right-left)*Math.min(t/DURATION,1);
+const yTemp=t=>bottomY-(bottomY-topY)*(t-yLo)/(yHi-yLo);
+const yFan=r=>bottomY-(bottomY-topY)*r/rpmMax;
+const yLoad=l=>bottomY-(bottomY-topY)*Math.min(l/lMax,1);
+for(let i=0;i<=4;i++){
+ const y=topY+(bottomY-topY)*i/4;line(left,y,right,y,C.grid,1);
+ label(left-8,y+4,(yHi-(yHi-yLo)*i/4).toFixed(0)+'°C',C.faint,12,'end');
+ label(right+8,y+4,Math.round(rpmMax*(4-i)/4),C.faint,12,'start');
+ label(loadAxis,y+4,Math.round(lMax*(4-i)/4),C.faint,12,'start');
+}
+for(let i=0;i<=4;i++){const t=DURATION*i/4,x=xOf(t);line(x,topY,x,bottomY,C.grid,1);
+ label(x,bottomY+18,t.toFixed(0)+'s',C.faint,12,'middle');}
+label(left,40,'CPU GPU °C',C.faint,11);label(right+8,40,'RPM',C.faint,11);
+label(loadAxis,40,'Load',C.faint,11);
+const series=[
+ {short:'CPU',name:'CPU temperature',unit:'°C',color:C.accent,dash:false,get:s=>s.cpu,y:yTemp},
+ {short:'GPU',name:'GPU temperature',unit:'°C',color:C.gpu,dash:false,get:s=>s.gpu,y:yTemp},
+ {short:'fan1',name:'CPU fan 1',unit:'RPM',color:C.fans[0],dash:'6 4',get:s=>s.fan[0],y:yFan},
+ {short:'fan2',name:'CPU fan 2',unit:'RPM',color:C.fans[1],dash:'6 4',get:s=>s.fan[1],y:yFan},
+ {short:'System fan',name:'System fan',unit:'RPM',color:C.fans[2],dash:'6 4',get:s=>s.fan[2],y:yFan},
+ {short:'Load',name:'System load',unit:'',color:C.green,dash:false,get:s=>s.load,y:yLoad}
+];
+const segments=[];let lx=left;
+for(const s of series){
+ line(lx,24,lx+18,24,s.color,2,s.dash);label(lx+24,28,s.short,s.color,13);lx+=s.short.length*8+52;
+ for(let i=0;i<SAMPLES.length-1;i++){
+  const a=s.get(SAMPLES[i]),b=s.get(SAMPLES[i+1]);if(a==null||b==null)continue;
+  const seg={x1:xOf(SAMPLES[i].t),y1:s.y(a),x2:xOf(SAMPLES[i+1].t),y2:s.y(b),
+   t1:SAMPLES[i].t,v1:a,t2:SAMPLES[i+1].t,v2:b,name:s.name,unit:s.unit};
+  segments.push(seg);line(seg.x1,seg.y1,seg.x2,seg.y2,s.color,2,s.dash);
+ }
+}
+function dist(x,y,s){const dx=s.x2-s.x1,dy=s.y2-s.y1;const l2=dx*dx+dy*dy;
+ let t=l2?((x-s.x1)*dx+(y-s.y1)*dy)/l2:0;t=Math.max(0,Math.min(1,t));
+ const px=s.x1+t*dx,py=s.y1+t*dy;return Math.hypot(x-px,y-py);}
+svg.addEventListener('mousemove',e=>{const r=svg.getBoundingClientRect();
+ const x=(e.clientX-r.left)*W/r.width,y=(e.clientY-r.topY)*H/r.height;let best=null;
+ for(const s of segments){const d=dist(x,y,s);if(d<=8&&(!best||d<best.d))best={d,s};}
+ if(best){const s=best.s;const first=Math.abs(x-s.x1)<=Math.abs(x-s.x2);
+  const t=first?s.t1:s.t2,v=first?s.v1:s.v2;
+  tip.innerHTML='<b>'+s.name+'</b><br>'+t+'s · '+v+(s.unit?' '+s.unit:'');
+  tip.style.display='block';tip.style.left=(e.clientX-r.left+14)+'px';
+  tip.style.topY=(e.clientY-r.topY+14)+'px';
+ }else tip.style.display='none';});
+svg.addEventListener('mouseleave',()=>tip.style.display='none');
+</script></body></html>"##;
+    Ok(html
+        .replace("__SAMPLES__", &format!("[{}]", data))
+        .replace("__DURATION__", &duration_secs.to_string())
+        .replace("__BG__", &hex_color(p.bg))
+        .replace("__PANEL__", &hex_color(p.panel))
+        .replace("__GRID__", &hex_color(p.border))
+        .replace("__TEXT__", &hex_color(p.text))
+        .replace("__FAINT__", &hex_color(p.faint))
+        .replace("__ACCENT__", &hex_color(p.accent))
+        .replace("__GREEN__", &hex_color(p.green))
+        .replace("__GPU__", &hex_rgb(GPU_RGB))
+        .replace("__FANS__", &format!("[{}]", FAN_RGB.iter().map(|c| format!("'{}'", hex_rgb(*c))).collect::<Vec<_>>().join(","))))
+}
+
+/// Write the interactive HTML graph to an exact path.
+pub fn save_html_to(
+    samples: &[Sample],
+    duration_secs: u64,
+    p: &Palette,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let html = encode_html(samples, duration_secs, p)?;
+    std::fs::write(path, html).map_err(|e| format!("writing {}: {}", path.display(), e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,6 +805,35 @@ mod tests {
             },
         ];
         assert_eq!(load_scale(&s), 12.0); // 9 * 1.25 = 11.25 -> ceil 12
+    }
+
+    #[test]
+    fn html_has_hover_and_load_label() {
+        let samples = vec![
+            Sample {
+                elapsed: 0,
+                cpu_temp: 50,
+                gpu_temp: Some(55),
+                load: 1.0,
+                fan_rpm: [2000, 2100, 1500],
+            },
+            Sample {
+                elapsed: 1,
+                cpu_temp: 52,
+                gpu_temp: Some(56),
+                load: 2.0,
+                fan_rpm: [2100, 2200, 1600],
+            },
+        ];
+        let p = crate::theme::palette(false);
+        let html = encode_html(&samples, 60, &p).unwrap();
+        assert!(html.contains("mousemove"));
+        assert!(html.contains("System fan"));
+        assert!(html.contains("Load"));
+        assert!(html.contains("const SAMPLES="));
+        if std::env::var_os("STRIXFANS_KEEP_HTML").is_some() {
+            std::fs::write("/tmp/sf-bench-hover.html", &html).unwrap();
+        }
     }
 
     #[test]
