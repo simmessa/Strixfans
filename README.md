@@ -63,6 +63,8 @@ one.
 
 ## Benchmark
 
+![Strix Fans benchmark view](assets/Screenshot_20261229_092601.png)
+
 The **Benchmark** tab runs a heat-soak test: one deterministic worker per
 logical core (fixed integer/float kernel, so runs are reproducible) keeps
 the CPU at 100% load for 30/60/120 s while a sampler records CPU and GPU
