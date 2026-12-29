@@ -51,26 +51,73 @@ if [ "$found" -eq 0 ]; then
     exit 1
 fi
 
+notes_dir=$(mktemp -d)
+trap 'rm -rf "$notes_dir"' EXIT
+
+# Build release notes from the commits since the previous release tag.
+# Feature commits are listed separately from fixes; release/chore commits are
+# intentionally omitted.
+write_release_notes() {
+    notes_tag=$1
+    notes_path=$2
+    notes_previous=$(git describe --tags --abbrev=0 "$notes_tag^" 2>/dev/null || true)
+    if [ -n "$notes_previous" ]; then
+        notes_range="$notes_previous..$notes_tag"
+    else
+        notes_range="$notes_tag"
+    fi
+
+    notes_features=$(git log --no-merges --reverse --pretty=format:'%s' "$notes_range" |
+        sed -n 's/^feat: //p' | sed 's/^/- /')
+    notes_fixes=$(git log --no-merges --reverse --pretty=format:'%s' "$notes_range" |
+        sed -n 's/^fix: //p' | sed 's/^/- /')
+
+    {
+        if [ -n "$notes_features" ]; then
+            echo "## New features"
+            echo
+            printf '%s\n' "$notes_features"
+        fi
+        if [ -n "$notes_fixes" ]; then
+            if [ -n "$notes_features" ]; then
+                echo
+            fi
+            echo "## Fixes"
+            echo
+            printf '%s\n' "$notes_fixes"
+        fi
+        if [ -z "$notes_features" ] && [ -z "$notes_fixes" ]; then
+            echo "No feature or fix commits in this release."
+        fi
+    } > "$notes_path"
+}
+
 for file in dist/*.AppImage; do
     [ -f "$file" ] || continue
     name=${file##*/}
     version=$(printf '%s\n' "$name" |
         sed -n 's/^Strix-Fans-v\([0-9][0-9.]*\)-x86_64\.AppImage$/\1/p')
     tag="v$version"
+    notes_path="$notes_dir/$tag.md"
+    write_release_notes "$tag" "$notes_path"
 
     if [ "$dry_run" -eq 1 ]; then
         echo "would publish $file to GitHub release $tag"
+        echo "release notes:"
+        sed 's/^/  /' "$notes_path"
         continue
     fi
 
     if gh release view "$tag" >/dev/null 2>&1; then
+        echo ">> updating release notes for $tag"
+        gh release edit "$tag" --notes-file "$notes_path"
         echo ">> uploading $file to existing release $tag"
         gh release upload "$tag" "$file" --clobber
     else
         echo ">> creating release $tag with $file"
         gh release create "$tag" "$file" \
             --title "Strix Fans $tag" \
-            --notes "Strix Fans $tag" \
+            --notes-file "$notes_path" \
             --verify-tag
     fi
 done

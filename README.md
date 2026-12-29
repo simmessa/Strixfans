@@ -105,6 +105,9 @@ release, create the release when necessary, or replace an existing asset:
 The publisher uses the GitHub CLI (`gh`, authenticated with `gh auth login`)
 and the repository's `origin` remote. It expects a local `v<version>` tag for
 each AppImage and validates all files and tags before publishing anything.
+Release notes are generated from `feat:` commits since the previous tag, with
+`fix:` commits listed in a separate section; existing releases have their
+notes updated before the AppImage is uploaded.
 
 ## System tray
 
