@@ -96,6 +96,16 @@ binary and the AppImage, then commits and tags. The icon is regenerated
 with `python3 dev/make-icon.py` (stylized fan with a halo, transparent
 background).
 
+To publish every versioned AppImage in `dist/` to its corresponding GitHub
+release, create the release when necessary, or replace an existing asset:
+
+    ./dev/publish-appimages.sh
+    ./dev/publish-appimages.sh --dry-run  # list the planned uploads only
+
+The publisher uses the GitHub CLI (`gh`, authenticated with `gh auth login`)
+and the repository's `origin` remote. It expects a local `v<version>` tag for
+each AppImage and validates all files and tags before publishing anything.
+
 ## System tray
 
 The app stays in the system tray (StatusNotifierItem / KSNI, pure Rust —
