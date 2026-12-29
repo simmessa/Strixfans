@@ -168,6 +168,10 @@ fn square_graph_card<F>(
     }
 }
 
+fn rgb32(rgb: [u8; 3]) -> Color32 {
+    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+}
+
 fn mode_color(p: &Palette, mode: &str) -> (Color32, Color32) {
     match mode {
         "curve" => (p.accent, p.accent_soft),
@@ -362,8 +366,8 @@ impl eframe::App for MyApp {
 
         self.top_bar(ctx, &p);
         egui::SidePanel::left("sidebar")
-            .resizable(false)
-            .exact_width(292.0)
+            .resizable(true)
+            .default_width(292.0)
             .show(ctx, |ui| self.sidebar(ui, &p));
         egui::CentralPanel::default().show(ctx, |ui| {
             if self.show_bench {
@@ -802,13 +806,10 @@ impl MyApp {
         frame.show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("CPU temperature · °C over time")
+                    egui::RichText::new("Benchmark telemetry")
                         .size(11.0)
                         .color(p.faint),
                 );
-                ui.add_space(8.0);
-                ui.colored_label(p.accent, egui::RichText::new("temp").size(10.0));
-                ui.colored_label(p.green, egui::RichText::new("load").size(10.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if running {
                         let (rect, _) =
@@ -856,13 +857,33 @@ impl MyApp {
                     }
                 });
             });
+            ui.add_space(4.0);
+            // every line is labelled with its series and unit
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    p.accent,
+                    egui::RichText::new("CPU temp °C").size(10.0),
+                );
+                ui.colored_label(
+                    rgb32(bench::GPU_RGB),
+                    egui::RichText::new("GPU temp °C").size(10.0),
+                );
+                for i in 0..3 {
+                    ui.colored_label(
+                        rgb32(bench::FAN_RGB[i]),
+                        egui::RichText::new(format!("Fan {} RPM", i + 1)).size(10.0),
+                    );
+                }
+                ui.colored_label(p.green, egui::RichText::new("load").size(10.0));
+            });
             ui.add_space(6.0);
 
             let h = ui.available_height().max(160.0);
             let (rect, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
             let left = rect.left() + 44.0;
-            let right = rect.right() - 40.0;
+            let right = rect.right() - 110.0;
+            let load_axis = right + 56.0;
             let top = rect.top() + 10.0;
             let bottom = rect.bottom() - 24.0;
             let dur = DURATIONS[self.bench_dur_idx].max(1) as f32;
@@ -875,15 +896,25 @@ impl MyApp {
                     p.faint,
                 );
             } else {
-                let temps: Vec<i32> = samples.iter().map(|s| s.1).collect();
+                let mut temps: Vec<i32> = samples.iter().map(|s| s.cpu_temp).collect();
+                temps.extend(samples.iter().filter_map(|s| s.gpu_temp));
                 let tmin = *temps.iter().min().unwrap_or(&0);
                 let tmax = *temps.iter().max().unwrap_or(&100);
                 let y_lo = (tmin - 5).max(0);
                 let y_hi = (tmax + 5).max(y_lo + 10);
-                let lmax = crate::bench::load_scale(&samples);
+                let lmax = bench::load_scale(&samples);
+                let rpm_max = samples
+                    .iter()
+                    .flat_map(|s| s.fan_rpm.iter().copied())
+                    .fold(0i32, |a, v| a.max(v));
+                let rpm_max = ((rpm_max as f32 * 1.1).ceil() as i32).max(1000);
                 let x_of = |s: u64| left + (right - left) * (s as f32 / dur).min(1.0);
-                let y_of = |t: i32| {
+                let y_temp = |t: i32| {
                     bottom - (bottom - top) * ((t - y_lo) as f32 / (y_hi - y_lo) as f32)
+                };
+                let y_fan = |rpm: i32| bottom - (bottom - top) * rpm as f32 / rpm_max as f32;
+                let y_load = |l: f32| {
+                    bottom - (bottom - top) * (l / lmax).clamp(0.0, 1.0)
                 };
                 for i in 0..=4 {
                     let y = top + (bottom - top) * i as f32 / 4.0;
@@ -899,13 +930,19 @@ impl MyApp {
                         egui::FontId::proportional(10.0),
                         p.faint,
                     );
-                }
-                for i in 0..=4 {
-                    let y = top + (bottom - top) * i as f32 / 4.0;
+                    let rpm = rpm_max * (4 - i) / 4;
                     ui.painter().text(
                         egui::pos2(right + 6.0, y),
                         egui::Align2::LEFT_CENTER,
-                        format!("{}", (lmax * (4 - i) as f32 / 4.0).round() as i32),
+                        format!("{}", rpm),
+                        egui::FontId::proportional(10.0),
+                        p.faint,
+                    );
+                    let load = lmax * (4 - i) as f32 / 4.0;
+                    ui.painter().text(
+                        egui::pos2(load_axis, y),
+                        egui::Align2::LEFT_CENTER,
+                        format!("{:.0}", load),
                         egui::FontId::proportional(10.0),
                         p.faint,
                     );
@@ -925,30 +962,65 @@ impl MyApp {
                         p.faint,
                     );
                 }
-                let y_load = |l: f32| {
-                    bottom - (bottom - top) * (l / lmax).clamp(0.0, 1.0)
-                };
+                // three fan RPM lines
+                for fan in 0..3 {
+                    let colour = rgb32(bench::FAN_RGB[fan]);
+                    for pair in samples.windows(2) {
+                        ui.painter().line(
+                            vec![
+                                egui::pos2(x_of(pair[0].elapsed), y_fan(pair[0].fan_rpm[fan])),
+                                egui::pos2(x_of(pair[1].elapsed), y_fan(pair[1].fan_rpm[fan])),
+                            ],
+                            Stroke::new(1.6, colour),
+                        );
+                    }
+                }
+                // system load
                 for pair in samples.windows(2) {
                     ui.painter().line(
                         vec![
-                            egui::pos2(x_of(pair[0].0), y_load(pair[0].2)),
-                            egui::pos2(x_of(pair[1].0), y_load(pair[1].2)),
+                            egui::pos2(x_of(pair[0].elapsed), y_load(pair[0].load)),
+                            egui::pos2(x_of(pair[1].elapsed), y_load(pair[1].load)),
                         ],
                         Stroke::new(2.0, p.green),
                     );
                 }
+                // GPU temperature, skipping sensor gaps
+                let gpu_colour = rgb32(bench::GPU_RGB);
+                for pair in samples.windows(2) {
+                    if let (Some(a), Some(b)) = (pair[0].gpu_temp, pair[1].gpu_temp) {
+                        ui.painter().line(
+                            vec![
+                                egui::pos2(x_of(pair[0].elapsed), y_temp(a)),
+                                egui::pos2(x_of(pair[1].elapsed), y_temp(b)),
+                            ],
+                            Stroke::new(2.0, gpu_colour),
+                        );
+                    }
+                }
+                // CPU temperature on top
                 for pair in samples.windows(2) {
                     ui.painter().line(
                         vec![
-                            egui::pos2(x_of(pair[0].0), y_of(pair[0].1)),
-                            egui::pos2(x_of(pair[1].0), y_of(pair[1].1)),
+                            egui::pos2(x_of(pair[0].elapsed), y_temp(pair[0].cpu_temp)),
+                            egui::pos2(x_of(pair[1].elapsed), y_temp(pair[1].cpu_temp)),
                         ],
                         Stroke::new(2.0, p.accent),
                     );
                 }
-                if let Some(&(s, t, _)) = samples.last() {
-                    ui.painter()
-                        .circle_filled(egui::pos2(x_of(s), y_of(t)), 4.0, p.accent);
+                if let Some(last) = samples.last() {
+                    ui.painter().circle_filled(
+                        egui::pos2(x_of(last.elapsed), y_temp(last.cpu_temp)),
+                        4.0,
+                        p.accent,
+                    );
+                    if let Some(gpu) = last.gpu_temp {
+                        ui.painter().circle_filled(
+                            egui::pos2(x_of(last.elapsed), y_temp(gpu)),
+                            4.0,
+                            gpu_colour,
+                        );
+                    }
                 }
             }
         });
@@ -964,12 +1036,12 @@ impl MyApp {
                 "—".to_string(),
             )
         } else {
-            let temps: Vec<i32> = samples.iter().map(|s| s.1).collect();
+            let temps: Vec<i32> = samples.iter().map(|s| s.cpu_temp).collect();
             (
                 format!("{} °C", temps[temps.len() - 1]),
                 format!("{} °C", temps.iter().max().unwrap()),
                 format!("{} °C", temps.iter().sum::<i32>() / temps.len() as i32),
-                format!("{:.1}", samples[samples.len() - 1].2),
+                format!("{:.1}", samples[samples.len() - 1].load),
             )
         };
         let elapsed = self

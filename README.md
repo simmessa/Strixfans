@@ -8,7 +8,8 @@ Built with **Rust + egui/eframe** — a native windowed app (X11/Wayland) with n
 Qt, no bundled runtimes and no plugin paths: one binary, standard desktop
 libraries only. The UI mirrors the approved mockups in [`mockups/`](mockups)
 (light/dark themes, sidebar with square CPU/GPU temperature and system-load
-graphs plus power-mode control, draggable ramp-up/ramp-down curve editor,
+graphs in a resizable sidebar plus power-mode control,
+draggable ramp-up/ramp-down curve editor,
 fixed/auto views).
 
 ## Features
@@ -62,10 +63,11 @@ one.
 
 The **Benchmark** tab runs a heat-soak test: one deterministic worker per
 logical core (fixed integer/float kernel, so runs are reproducible) keeps
-the CPU at 100% load for 30/60/120 s while a sampler records the CPU
-temperature at 1 Hz. The view shows the live graph — CPU temperature plus the 1-minute
-system load on a second, auto-scaled axis — and Current/Max/Average/Load/
-Elapsed stats. **Save image** opens a file dialog and writes the graph as
+the CPU at 100% load for 30/60/120 s while a sampler records CPU and GPU
+temperature, all three fan RPMs and the 1-minute system load at 1 Hz.
+The view shows the live graph with every series labelled: CPU/GPU
+temperature on the left °C axis, fan RPM on the right axis and load on the
+far-right axis — plus Current/Max/Average/Load/Elapsed stats. **Save image** opens a file dialog and writes the graph as
 a PNG (built-in dependency-free encoder) with the default name
 `strix-fans-benchmark-<timestamp>.png`. The load only reads sysfs, so no
 elevation is involved.

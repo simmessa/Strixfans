@@ -12,6 +12,25 @@ use crate::theme::Palette;
 
 pub const DURATIONS: [u64; 3] = [30, 60, 120];
 
+/// One 1 Hz benchmark sample. Temperatures are °C, fan_rpm is RPM and
+/// load is the 1-minute system load average.
+#[derive(Clone, Copy, Debug)]
+pub struct Sample {
+    pub elapsed: u64,
+    pub cpu_temp: i32,
+    pub gpu_temp: Option<i32>,
+    pub load: f32,
+    pub fan_rpm: [i32; 3],
+}
+
+/// Fixed colours shared by the live graph and the PNG export.
+pub const GPU_RGB: [u8; 3] = [245, 158, 11];
+pub const FAN_RGB: [[u8; 3]; 3] = [
+    [80, 140, 255],
+    [190, 90, 220],
+    [40, 180, 180],
+];
+
 /// Deterministic load kernel: integer LCG mixed with float ops, identical
 /// on every run so results are reproducible. Runs until `stop` or `until`.
 fn burn(stop: &AtomicBool, until: Instant, seed: u64) {
@@ -31,7 +50,7 @@ fn burn(stop: &AtomicBool, until: Instant, seed: u64) {
 pub struct BenchRun {
     pub started: Instant,
     pub duration: Duration,
-    samples: Arc<Mutex<Vec<(u64, i32, f32)>>>,
+    samples: Arc<Mutex<Vec<Sample>>>,
     stop: Arc<AtomicBool>,
     handles: Vec<JoinHandle<()>>,
     joined: bool,
@@ -50,8 +69,8 @@ pub fn system_load() -> Option<f32> {
     parse_loadavg(&s)
 }
 
-pub fn load_scale(samples: &[(u64, i32, f32)]) -> f32 {
-    let m = samples.iter().fold(0.0f32, |a, s| a.max(s.2));
+pub fn load_scale(samples: &[Sample]) -> f32 {
+    let m = samples.iter().fold(0.0f32, |a, s| a.max(s.load));
     (m * 1.25).ceil().max(4.0)
 }
 
@@ -59,7 +78,7 @@ impl BenchRun {
     /// Start `duration` seconds of load; `root` overrides the sysfs path
     /// (used by tests).
     pub fn start(duration: Duration, root: Option<std::path::PathBuf>) -> Self {
-        let samples: Arc<Mutex<Vec<(u64, i32, f32)>>> = Arc::new(Mutex::new(Vec::new()));
+        let samples: Arc<Mutex<Vec<Sample>>> = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let mut handles = Vec::new();
         let cores = std::thread::available_parallelism()
@@ -91,15 +110,21 @@ impl BenchRun {
                         if started.elapsed() > duration + Duration::from_secs(2) {
                             break;
                         }
-                        if let Ok(t) = backend.read_temp() {
+                        if let (Ok(t), Ok(fans)) =
+                            (backend.read_temp(), backend.read_fan_rpms())
+                        {
                             let s = started.elapsed().as_secs();
-                            let load = parse_loadavg(
-                                &std::fs::read_to_string("/proc/loadavg").unwrap_or_default(),
-                            )
-                            .unwrap_or(0.0);
+                            let load = system_load().unwrap_or(0.0);
+                            let gpu = crate::backend::read_gpu_temp();
                             if let Ok(mut v) = samples2.lock() {
-                                if v.last().map(|(l, ..)| *l < s).unwrap_or(true) {
-                                    v.push((s, t, load));
+                                if v.last().map(|smp| smp.elapsed < s).unwrap_or(true) {
+                                    v.push(Sample {
+                                        elapsed: s,
+                                        cpu_temp: t,
+                                        gpu_temp: gpu,
+                                        load,
+                                        fan_rpm: fans,
+                                    });
                                 }
                             }
                         }
@@ -142,7 +167,7 @@ impl BenchRun {
         }
     }
 
-    pub fn samples(&self) -> Vec<(u64, i32, f32)> {
+    pub fn samples(&self) -> Vec<Sample> {
         self.samples.lock().map(|v| v.clone()).unwrap_or_default()
     }
 }
@@ -248,6 +273,10 @@ fn glyph(c: char) -> Option<[u8; 7]> {
         'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
         'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
         'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'f' => [0x06, 0x09, 0x08, 0x1C, 0x08, 0x08, 0x08],
         'a' => [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F],
         'c' => [0x00, 0x00, 0x0F, 0x10, 0x10, 0x10, 0x0F],
         'd' => [0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F],
@@ -344,7 +373,7 @@ impl Canvas {
 
 /// Render the recorded graph to a PNG file under `dir`.
 pub fn encode(
-    samples: &[(u64, i32, f32)],
+    samples: &[Sample],
     duration_secs: u64,
     p: &Palette,
 ) -> Result<Vec<u8>, String> {
@@ -357,43 +386,83 @@ pub fn encode(
     let text = [p.faint.r(), p.faint.g(), p.faint.b(), 255];
     let accent = [p.accent.r(), p.accent.g(), p.accent.b(), 255];
     let green = [p.green.r(), p.green.g(), p.green.b(), 255];
+    let gpu = [GPU_RGB[0], GPU_RGB[1], GPU_RGB[2], 255];
+    let fans = [
+        [FAN_RGB[0][0], FAN_RGB[0][1], FAN_RGB[0][2], 255],
+        [FAN_RGB[1][0], FAN_RGB[1][1], FAN_RGB[1][2], 255],
+        [FAN_RGB[2][0], FAN_RGB[2][1], FAN_RGB[2][2], 255],
+    ];
     let mut cv = Canvas::new(w, h, bg);
 
+    // left: temperatures, right: fan RPM, far right: system load
     let left = 64i64;
+    let right = w as i64 - 150;
+    let load_axis = right + 70;
     let bottom = h as i64 - 48;
-    let top = 56i64;
-    let right = w as i64 - 64;
+    let top = 64i64;
 
-    let temps: Vec<i32> = samples.iter().map(|s| s.1).collect();
+    let mut temps: Vec<i32> = samples.iter().map(|s| s.cpu_temp).collect();
+    temps.extend(samples.iter().filter_map(|s| s.gpu_temp));
     let tmax = *temps.iter().max().unwrap_or(&100);
     let tmin = *temps.iter().min().unwrap_or(&0);
     let y_lo = (tmin - 5).max(0);
     let y_hi = (tmax + 5).max(y_lo + 10);
+    let rpm_max = samples
+        .iter()
+        .flat_map(|s| s.fan_rpm.iter().copied())
+        .fold(0i64, |a, v| a.max(v as i64));
+    let rpm_max = ((rpm_max as f32 * 1.1).ceil() as i64).max(1000);
+    let lmax = load_scale(samples);
     let x_of = |s: u64| left + (right - left) * s as i64 / duration_secs.max(1) as i64;
-    let y_of = |t: i32| {
+    let y_temp = |t: i32| {
         bottom - (bottom - top) * (t - y_lo) as i64 / (y_hi - y_lo) as i64
     };
+    let y_fan = |rpm: i32| bottom - (bottom - top) * rpm as i64 / rpm_max;
+    let y_load = |l: f32| bottom - (bottom - top) * (l / lmax).clamp(0.0, 1.0) as i64;
 
-    cv.text(left - 8, 16, "CPU temperature vs time", text, 2);
-    // legend, top right
-    cv.text(right - 36, 16, "load", green, 2);
-    cv.text(right - 36 - 48 - 24, 16, "temp", accent, 2);
+    // legend: every line is labelled with its series and unit
+    let legend: [(&str, [u8; 4]); 6] = [
+        ("CPU", accent),
+        ("GPU", gpu),
+        ("fan1", fans[0]),
+        ("fan2", fans[1]),
+        ("fan3", fans[2]),
+        ("load", green),
+    ];
+    let mut lx = left;
+    for (label, colour) in legend {
+        cv.text(lx, 16, label, colour, 2);
+        lx += (label.len() as i64 + 2) * 12;
+    }
+    cv.text(left, 40, "CPU GPU °C", text, 1);
+    cv.text(right + 8, 40, "RPM", text, 1);
+    cv.text(load_axis, 40, "load", text, 1);
 
-    // grid + y labels
+    // grid + temperature axis
     for i in 0..=4 {
         let t = y_lo + (y_hi - y_lo) * i / 4;
-        let y = y_of(t);
+        let y = y_temp(t);
         for x in left..=right {
             cv.put(x, y, grid);
         }
         cv.text(left - 44, y - 7, &format!("{}°C", t), text, 2);
     }
-    // right axis: system load, auto-scaled
-    let lmax = load_scale(samples);
+    // fan RPM axis
     for i in 0..=4 {
         let y = top + (bottom - top) * i as i64 / 4;
         cv.text(
             right + 8,
+            y - 7,
+            &format!("{}", rpm_max * (4 - i) / 4),
+            text,
+            2,
+        );
+    }
+    // system load axis
+    for i in 0..=4 {
+        let y = top + (bottom - top) * i as i64 / 4;
+        cv.text(
+            load_axis,
             y - 7,
             &format!("{}", (lmax * (4 - i) as f32 / 4.0).round() as i32),
             text,
@@ -415,22 +484,52 @@ pub fn encode(
         cv.text(x - 10, bottom + 12, &label, text, 2);
     }
 
-    // curves: load (green, right axis) under temperature (accent)
-    let y_load = |l: f32| bottom - (bottom - top) * (l / lmax).clamp(0.0, 1.0) as i64;
+    // fan RPM curves
+    for fan in 0..3 {
+        for pair in samples.windows(2) {
+            cv.line(
+                x_of(pair[0].elapsed),
+                y_fan(pair[0].fan_rpm[fan]),
+                x_of(pair[1].elapsed),
+                y_fan(pair[1].fan_rpm[fan]),
+                fans[fan],
+            );
+        }
+    }
+    // system load
     for pair in samples.windows(2) {
         cv.line(
-            x_of(pair[0].0),
-            y_load(pair[0].2),
-            x_of(pair[1].0),
-            y_load(pair[1].2),
+            x_of(pair[0].elapsed),
+            y_load(pair[0].load),
+            x_of(pair[1].elapsed),
+            y_load(pair[1].load),
             green,
         );
     }
+    // GPU temperature (skip gaps when the sensor is unavailable)
     for pair in samples.windows(2) {
-        cv.line(x_of(pair[0].0), y_of(pair[0].1), x_of(pair[1].0), y_of(pair[1].1), accent);
+        if let (Some(a), Some(b)) = (pair[0].gpu_temp, pair[1].gpu_temp) {
+            cv.line(
+                x_of(pair[0].elapsed),
+                y_temp(a),
+                x_of(pair[1].elapsed),
+                y_temp(b),
+                gpu,
+            );
+        }
     }
-    if let Some(&(s, t, _)) = samples.last() {
-        let (cx, cy) = (x_of(s), y_of(t));
+    // CPU temperature on top
+    for pair in samples.windows(2) {
+        cv.line(
+            x_of(pair[0].elapsed),
+            y_temp(pair[0].cpu_temp),
+            x_of(pair[1].elapsed),
+            y_temp(pair[1].cpu_temp),
+            accent,
+        );
+    }
+    if let Some(last) = samples.last() {
+        let (cx, cy) = (x_of(last.elapsed), y_temp(last.cpu_temp));
         for dy in -3..=3i64 {
             for dx in -3..=3i64 {
                 if dx * dx + dy * dy <= 9 {
@@ -445,7 +544,7 @@ pub fn encode(
 
 /// Write the graph PNG to a timestamped file under `dir`.
 pub fn save_png(
-    samples: &[(u64, i32, f32)],
+    samples: &[Sample],
     duration_secs: u64,
     p: &Palette,
     dir: &std::path::Path,
@@ -463,7 +562,7 @@ pub fn save_png(
 
 /// Write the graph PNG to an exact path (file-dialog destination).
 pub fn save_png_to(
-    samples: &[(u64, i32, f32)],
+    samples: &[Sample],
     duration_secs: u64,
     p: &Palette,
     path: &std::path::Path,
@@ -483,6 +582,11 @@ mod tests {
         let t = dir.join("temp1");
         std::fs::create_dir_all(&t).unwrap();
         std::fs::write(t.join("temp"), "55\n").unwrap();
+        for fan in 1..=3 {
+            let d = dir.join(format!("fan{}", fan));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("rpm"), (2000 + fan * 100).to_string()).unwrap();
+        }
         dir
     }
 
@@ -497,23 +601,44 @@ mod tests {
         run.join();
         let s = run.samples();
         assert!(s.len() >= 1, "expected samples, got {:?}", s);
-        assert!(s.iter().all(|(_, t, _)| *t == 55));
+        assert!(s.iter().all(|smp| smp.cpu_temp == 55));
+        assert!(s.iter().all(|smp| smp.fan_rpm == [2100, 2200, 2300]));
     }
 
     #[test]
     fn loadavg_parses_first_field() {
         assert_eq!(parse_loadavg("3.25 2.00 1.50 2/345 999"), Some(3.25));
         assert_eq!(parse_loadavg("garbage"), None);
-        let s = vec![(0, 50, 1.0), (1, 50, 9.0)];
+        let s = vec![
+            Sample {
+                elapsed: 0,
+                cpu_temp: 50,
+                gpu_temp: Some(60),
+                load: 1.0,
+                fan_rpm: [2000; 3],
+            },
+            Sample {
+                elapsed: 1,
+                cpu_temp: 50,
+                gpu_temp: Some(60),
+                load: 9.0,
+                fan_rpm: [2000; 3],
+            },
+        ];
         assert_eq!(load_scale(&s), 12.0); // 9 * 1.25 = 11.25 -> ceil 12
     }
 
     #[test]
     fn png_is_well_formed() {
-        let samples: Vec<(u64, i32, f32)> =
-            (0..60u64)
-                .map(|i| (i, 50 + (i as i32) / 6, 8.0 + (i % 3) as f32))
-                .collect();
+        let samples: Vec<Sample> = (0..60u64)
+            .map(|i| Sample {
+                elapsed: i,
+                cpu_temp: 50 + (i as i32) / 6,
+                gpu_temp: Some(55 + (i as i32) / 8),
+                load: 8.0 + (i % 3) as f32,
+                fan_rpm: [2000 + i as i32 * 10, 2100, 2200],
+            })
+            .collect();
         let dir = std::env::temp_dir().join(format!("sf-bench-png-{}", std::process::id()));
         let p = crate::theme::palette(false);
         let path = save_png(&samples, 60, &p, &dir).unwrap();

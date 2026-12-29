@@ -244,6 +244,17 @@ impl Backend {
         Ok(parse_int(&s, "temp1/temp"))
     }
 
+    /// Current RPM of all three fans (used by the benchmark sampler).
+    pub fn read_fan_rpms(&self) -> Result<[i32; 3], SysfsError> {
+        let mut rpms = [0; 3];
+        for (i, rpm) in rpms.iter_mut().enumerate() {
+            let fan = format!("fan{}", i + 1);
+            let s = self.read(&[&fan, "rpm"])?;
+            *rpm = parse_int(&s, &format!("{}/rpm", fan));
+        }
+        Ok(rpms)
+    }
+
     pub fn read_curve(&self, fan: usize, which: &str) -> Result<Vec<i32>, SysfsError> {
         let fan = format!("fan{}", fan + 1);
         let what = format!("{}_curve", which);
