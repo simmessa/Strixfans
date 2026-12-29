@@ -77,6 +77,61 @@ fn parse_int(value: &str, what: &str) -> i32 {
     }
 }
 
+static GPU_TEMP_ERROR_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// GPU temperature in °C from the amdgpu hwmon sensor (temp1_input is in
+/// millidegrees). Returns None when no amdgpu sensor is present; the
+/// failure is logged only once so polling does not spam the log.
+pub fn read_gpu_temp() -> Option<i32> {
+    let base = std::env::var_os("STRIXFANS_HWMON")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/sys/class/hwmon"));
+    let mut failure = None;
+    if let Ok(entries) = fs::read_dir(&base) {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let is_amdgpu = fs::read_to_string(dir.join("name"))
+                .map(|s| s.trim() == "amdgpu")
+                .unwrap_or(false);
+            if !is_amdgpu {
+                continue;
+            }
+            let input = dir.join("temp1_input");
+            match fs::read_to_string(&input) {
+                Ok(raw) => match raw.trim().parse::<i32>() {
+                    Ok(milli) => {
+                        GPU_TEMP_ERROR_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
+                        return Some(milli / 1000);
+                    }
+                    Err(e) => {
+                        failure = Some(format!(
+                            "parsing GPU temperature '{}': {}",
+                            raw.trim(),
+                            e
+                        ));
+                    }
+                },
+                Err(e) => {
+                    failure = Some(format!(
+                        "reading GPU temperature {}: {}",
+                        input.display(),
+                        e
+                    ));
+                }
+            }
+            break;
+        }
+    }
+    if failure.is_none() {
+        failure = Some("GPU temperature: no amdgpu hwmon temp1_input found".into());
+    }
+    if !GPU_TEMP_ERROR_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        crate::log_error(failure.unwrap_or_else(|| "GPU temperature unavailable".into()));
+    }
+    None
+}
+
 pub struct Backend {
     root: PathBuf,
     pending: Pending,
@@ -279,6 +334,20 @@ impl Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_temp_reads_amdgpu_hwmon() {
+        let dir = std::env::temp_dir().join(format!("sf-hwmon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("hwmon3")).unwrap();
+        std::fs::write(dir.join("hwmon3/name"), "amdgpu\n").unwrap();
+        std::fs::write(dir.join("hwmon3/temp1_input"), "79000\n").unwrap();
+        std::env::set_var("STRIXFANS_HWMON", &dir);
+        let temp = read_gpu_temp();
+        std::env::remove_var("STRIXFANS_HWMON");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(temp, Some(79));
+    }
 
     fn fake_tree_named(tag: &str) -> PathBuf {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

@@ -44,6 +44,12 @@ fn parse_loadavg(s: &str) -> Option<f32> {
 
 /// Right-axis maximum for the load curve: a little headroom over the
 /// highest sample, at least 4.
+/// Current 1-minute system load average, or None if unreadable.
+pub fn system_load() -> Option<f32> {
+    let s = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    parse_loadavg(&s)
+}
+
 pub fn load_scale(samples: &[(u64, i32, f32)]) -> f32 {
     let m = samples.iter().fold(0.0f32, |a, s| a.max(s.2));
     (m * 1.25).ceil().max(4.0)

@@ -41,6 +41,8 @@ pub struct MyApp {
     sel: usize,
     snap: Option<Snapshot>,
     hist: VecDeque<i32>,
+    gpu_hist: VecDeque<i32>,
+    load_hist: VecDeque<f32>,
     last_poll: Instant,
     status: String,
     status_err: bool,
@@ -73,6 +75,96 @@ fn temp_line_color(t: f32) -> Color32 {
         lerp(green, amber, f * 2.0)
     } else {
         lerp(amber, red, (f - 0.5) * 2.0)
+    }
+}
+
+/// A sidebar graph card whose plot area is exactly square. The header
+/// shows the label and current value; the plot gets a grid and a
+/// per-segment coloured line.
+fn square_graph_card<F>(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    value: String,
+    values: &[f32],
+    y_min: f32,
+    y_max: f32,
+    color: F,
+) where
+    F: Fn(f32) -> Color32,
+{
+    let width = ui.available_width();
+    let side = (width - 28.0).max(40.0);
+    let height = 44.0 + side + 14.0;
+    let (card_rect, _) =
+        ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    ui.painter()
+        .rect_filled(card_rect, egui::Rounding::same(10), p.panel2);
+    ui.painter().text(
+        egui::pos2(card_rect.left() + 14.0, card_rect.top() + 12.0),
+        egui::Align2::LEFT_TOP,
+        label,
+        egui::FontId::proportional(11.0),
+        p.faint,
+    );
+    ui.painter().text(
+        egui::pos2(card_rect.right() - 14.0, card_rect.top() + 8.0),
+        egui::Align2::RIGHT_TOP,
+        value,
+        egui::FontId::proportional(20.0),
+        p.text,
+    );
+
+    let plot = Rect::from_min_size(
+        egui::pos2(card_rect.left() + 14.0, card_rect.top() + 44.0),
+        Vec2::new(side, side),
+    );
+    for i in 0..=4 {
+        let y = plot.top() + plot.height() * i as f32 / 4.0;
+        ui.painter().line(
+            vec![egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+            Stroke::new(1.0, p.border),
+        );
+        let v = y_max - (y_max - y_min) * i as f32 / 4.0;
+        ui.painter().text(
+            egui::pos2(plot.left() + 4.0, y + 2.0),
+            egui::Align2::LEFT_TOP,
+            format!("{:.0}", v),
+            egui::FontId::proportional(9.0),
+            p.faint,
+        );
+    }
+    if values.len() < 2 {
+        ui.painter().text(
+            plot.center(),
+            egui::Align2::CENTER_CENTER,
+            "waiting for samples…",
+            egui::FontId::proportional(11.0),
+            p.faint,
+        );
+        return;
+    }
+    let span = (y_max - y_min).max(0.001);
+    let n = values.len();
+    let pts: Vec<egui::Pos2> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let x = plot.left() + plot.width() * i as f32 / (n - 1) as f32;
+            let k = ((v - y_min) / span).clamp(0.0, 1.0);
+            egui::pos2(x, plot.bottom() - plot.height() * k)
+        })
+        .collect();
+    for (i, seg) in pts.windows(2).enumerate() {
+        let avg = (values[i] + values[i + 1]) / 2.0;
+        ui.painter().add(egui::Shape::line_segment(
+            [seg[0], seg[1]],
+            egui::Stroke::new(1.8, color(avg)),
+        ));
+    }
+    if let Some(last) = pts.last() {
+        ui.painter()
+            .circle_filled(*last, 3.0, color(values[values.len() - 1]));
     }
 }
 
@@ -109,6 +201,8 @@ impl MyApp {
             sel: 0,
             snap: None,
             hist: VecDeque::new(),
+            gpu_hist: VecDeque::new(),
+            load_hist: VecDeque::new(),
             last_poll: Instant::now() - POLL,
             status: String::new(),
             status_err: false,
@@ -142,6 +236,18 @@ impl MyApp {
             Err(e) => {
                 self.snap = None;
                 self.set_status(format!("{}", e), true);
+            }
+        }
+        if let Some(load) = bench::system_load() {
+            self.load_hist.push_back(load);
+            if self.load_hist.len() > 60 {
+                self.load_hist.pop_front();
+            }
+        }
+        if let Some(gpu) = crate::backend::read_gpu_temp() {
+            self.gpu_hist.push_back(gpu);
+            if self.gpu_hist.len() > 60 {
+                self.gpu_hist.pop_front();
             }
         }
         if self.curves_for != Some(self.sel) && !self.backend.has_pending(self.sel) {
@@ -376,58 +482,67 @@ impl MyApp {
     }
 
     fn sidebar(&mut self, ui: &mut Ui, p: &Palette) {
+        // the square graphs are tall; keep power mode and fans reachable
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.sidebar_contents(ui, p));
+    }
+
+    fn sidebar_contents(&mut self, ui: &mut Ui, p: &Palette) {
         ui.add_space(6.0);
-        // temperature card
-        let (card_rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 124.0), Sense::hover());
-        ui.painter().rect_filled(card_rect, egui::Rounding::same(10), p.panel2);
-        let temp = self.snap.as_ref().map(|s| s.temp).unwrap_or(0);
-        ui.painter().text(
-            egui::pos2(card_rect.left() + 14.0, card_rect.top() + 12.0),
-            egui::Align2::LEFT_TOP,
-            format!("{}°C", temp),
-            egui::FontId::proportional(26.0),
-            p.text,
-        );
-        ui.painter().text(
-            egui::pos2(card_rect.left() + 14.0, card_rect.top() + 44.0),
-            egui::Align2::LEFT_TOP,
+        let temp_values: Vec<f32> = self.hist.iter().map(|v| *v as f32).collect();
+        let gpu_values: Vec<f32> = self.gpu_hist.iter().map(|v| *v as f32).collect();
+        let load_values: Vec<f32> = self.load_hist.iter().copied().collect();
+        let temp_value = self
+            .snap
+            .as_ref()
+            .map(|s| format!("{}°C", s.temp))
+            .unwrap_or_else(|| "—".into());
+        let gpu_value = gpu_values
+            .last()
+            .map(|v| format!("{}°C", *v as i32))
+            .unwrap_or_else(|| "—".into());
+        let load_value = load_values
+            .last()
+            .map(|v| format!("{:.1}", v))
+            .unwrap_or_else(|| "—".into());
+        square_graph_card(
+            ui,
+            p,
             "CPU temperature",
-            egui::FontId::proportional(11.0),
-            p.faint,
+            temp_value,
+            &temp_values,
+            TEMP_LO as f32,
+            TEMP_HI as f32,
+            temp_line_color,
         );
-        // sparkline, coloured by temperature: green cool → red at 100 °C
-        if self.hist.len() > 1 {
-            let w = card_rect.width() - 28.0;
-            let h = 44.0;
-            let x0 = card_rect.left() + 14.0;
-            let y0 = card_rect.top() + 66.0;
-            let maxv = self.hist.iter().copied().max().unwrap_or(1).max(1) as f32;
-            let minv = self.hist.iter().copied().min().unwrap_or(0) as f32;
-            let span = (maxv - minv).max(1.0);
-            let n = self.hist.len();
-            let pts: Vec<(egui::Pos2, i32)> = self
-                .hist
-                .iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    (
-                        egui::pos2(
-                            x0 + w * i as f32 / (n - 1) as f32,
-                            y0 + h - h * ((*v) as f32 - minv) / span,
-                        ),
-                        *v,
-                    )
-                })
-                .collect();
-            for seg in pts.windows(2) {
-                let t = ((seg[0].1 + seg[1].1) / 2) as f32;
-                ui.painter().add(egui::Shape::line_segment(
-                    [seg[0].0, seg[1].0],
-                    egui::Stroke::new(1.6, temp_line_color(t)),
-                ));
-            }
-        }
+        ui.add_space(10.0);
+        square_graph_card(
+            ui,
+            p,
+            "GPU temperature",
+            gpu_value,
+            &gpu_values,
+            TEMP_LO as f32,
+            TEMP_HI as f32,
+            temp_line_color,
+        );
+        ui.add_space(10.0);
+        let lmax = load_values
+            .iter()
+            .copied()
+            .fold(4.0f32, |m, v| m.max(v * 1.25))
+            .max(4.0);
+        square_graph_card(
+            ui,
+            p,
+            "System load",
+            load_value,
+            &load_values,
+            0.0,
+            lmax,
+            |_| p.green,
+        );
 
         ui.add_space(14.0);
         ui.label(egui::RichText::new("Power mode").size(12.0).color(p.faint));

@@ -7,8 +7,9 @@ MiniPC, Corsair AI Workstation 300).
 Built with **Rust + egui/eframe** — a native windowed app (X11/Wayland) with no
 Qt, no bundled runtimes and no plugin paths: one binary, standard desktop
 libraries only. The UI mirrors the approved mockups in [`mockups/`](mockups)
-(light/dark themes, sidebar with temperature sparkline and power-mode control,
-draggable ramp-up/ramp-down curve editor, fixed/auto views).
+(light/dark themes, sidebar with square CPU/GPU temperature and system-load
+graphs plus power-mode control, draggable ramp-up/ramp-down curve editor,
+fixed/auto views).
 
 ## Features
 
@@ -120,6 +121,7 @@ tail -f ~/.cache/strix-fans.log
 | `fanN/level` | 0–5 duty steps (0%, 20% … 100%) |
 | `fanN/rampup_curve`, `rampdown_curve` | 5 comma-separated °C thresholds |
 | `temp1/temp`, `temp1/min`, `temp1/max` | CPU package temperature |
+| `hwmon*/name=amdgpu`, `temp1_input` | GPU temperature (millidegrees → °C) |
 | `apu/power_mode` | `quiet` \| `balanced` \| `performance` |
 
 Set `STRIXFANS_SYSFS=/path/to/fake/tree` to run against a fake sysfs (test
