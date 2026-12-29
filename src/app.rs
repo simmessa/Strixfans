@@ -837,9 +837,12 @@ impl MyApp {
         frame.show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Benchmark telemetry")
-                        .size(11.0)
-                        .color(p.faint),
+                    egui::RichText::new(format!(
+                        "Benchmark made with Strix Fans version v{}",
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .size(11.0)
+                    .color(p.faint),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if running {

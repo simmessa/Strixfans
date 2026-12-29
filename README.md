@@ -75,8 +75,9 @@ a 1920×1080 PNG (built-in dependency-free encoder, rendered at 2× to match
 the live layout) with the default name
 `strix-fans-benchmark-<timestamp>.png`. Hovering near a line in the live
 view shows the actual sampled value. **Save HTML** writes a self-contained
-SVG/JavaScript version with the same hover tooltip. The load only reads
-sysfs, so no elevation is involved.
+SVG/JavaScript version with the same hover tooltip. The live view and both
+exports carry a “Benchmark made with Strix Fans version vX.Y.Z” heading.
+The load only reads sysfs, so no elevation is involved.
 
 ## Releases
 

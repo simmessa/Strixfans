@@ -475,6 +475,16 @@ pub fn encode(
         cv.text(lx, 16, label, colour, 2);
         lx += (label.len() as i64 + 2) * 12;
     }
+    cv.text(
+        left,
+        2,
+        &format!(
+            "Benchmark made with Strix Fans version v{}",
+            env!("CARGO_PKG_VERSION")
+        ),
+        text,
+        1,
+    );
     cv.text(left, 40, "CPU GPU °C", text, 1);
     cv.text(right + 8, 40, "RPM", text, 1);
     cv.text(load_axis, 40, "Load", text, 1);
@@ -653,12 +663,14 @@ pub fn encode_html(
 <title>Strix Fans benchmark</title>
 <style>
  body{margin:0;background:__BG__;font-family:-apple-system,"Segoe UI",Inter,Arial,sans-serif}
+ h1{font-size:18px;font-weight:650;margin:0 0 12px;color:__TEXT__}
  #wrap{position:relative;width:960px;max-width:100%;margin:24px auto}
  svg{width:100%;height:auto;display:block;background:__PANEL__;border:1px solid __GRID__;border-radius:14px}
  #tip{display:none;position:absolute;pointer-events:none;background:__PANEL__;color:__TEXT__;
       border:1px solid __GRID__;border-radius:8px;padding:6px 9px;font-size:12px;line-height:1.4;
       box-shadow:0 2px 8px rgba(0,0,0,.18);white-space:nowrap}
 </style></head><body>
+<h1>Benchmark made with Strix Fans version v__VERSION__</h1>
 <div id="wrap"><svg id="graph" viewBox="0 0 960 540"></svg><div id="tip"></div></div>
 <script>
 const SAMPLES=__SAMPLES__;
@@ -729,6 +741,7 @@ svg.addEventListener('mouseleave',()=>tip.style.display='none');
     Ok(html
         .replace("__SAMPLES__", &format!("[{}]", data))
         .replace("__DURATION__", &duration_secs.to_string())
+        .replace("__VERSION__", env!("CARGO_PKG_VERSION"))
         .replace("__BG__", &hex_color(p.bg))
         .replace("__PANEL__", &hex_color(p.panel))
         .replace("__GRID__", &hex_color(p.border))
@@ -831,6 +844,7 @@ mod tests {
         assert!(html.contains("System fan"));
         assert!(html.contains("Load"));
         assert!(html.contains("const SAMPLES="));
+        assert!(html.contains("Benchmark made with Strix Fans version v"));
         assert!(html.contains("r.top"));
         assert!(html.contains("tip.style.top="));
         assert!(!html.contains("r.topY"));
