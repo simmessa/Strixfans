@@ -1357,7 +1357,7 @@ impl MyApp {
                 let sub = if running {
                     "Running — loading the GPU…"
                 } else if samples.is_empty() {
-                    "Heat-soak test: load the GPU, record temperature and utilization."
+                    "Heat-soak test: load the GPU, record GPU and fan sensors."
                 } else {
                     "Last run — export the graph or start a new one."
                 };
@@ -1527,6 +1527,12 @@ impl MyApp {
                     p.green,
                     egui::RichText::new("GPU busy %").size(10.0),
                 );
+                for fan in 0..3 {
+                    ui.colored_label(
+                        rgb32(bench::FAN_RGB[fan]),
+                        egui::RichText::new(format!("{} RPM", FAN_NAMES[fan])).size(10.0),
+                    );
+                }
             });
             ui.add_space(6.0);
 
@@ -1536,7 +1542,8 @@ impl MyApp {
                 Sense::hover(),
             );
             let left = rect.left() + 44.0;
-            let right = rect.right() - 70.0;
+            let right = rect.right() - 150.0;
+            let fan_axis = right + 82.0;
             let top = rect.top() + 10.0;
             let bottom = rect.bottom() - 24.0;
             let duration = DURATIONS[self.bench_dur_idx].max(1) as f32;
@@ -1549,6 +1556,15 @@ impl MyApp {
                     p.faint,
                 );
             } else {
+                if samples.iter().all(|sample| sample.gpu_busy.is_none()) {
+                    ui.painter().text(
+                        egui::pos2((left + right) * 0.5, top + 18.0),
+                        egui::Align2::CENTER_CENTER,
+                        "GPU utilization sensor unavailable",
+                        egui::FontId::proportional(11.0),
+                        p.amber,
+                    );
+                }
                 let temps: Vec<i32> = samples.iter().filter_map(|s| s.gpu_temp).collect();
                 let (tmin, tmax) = temps
                     .iter()
@@ -1568,6 +1584,15 @@ impl MyApp {
                 };
                 let y_busy = |busy: f32| {
                     bottom - (bottom - top) * (busy / 100.0).clamp(0.0, 1.0)
+                };
+                let rpm_max = samples
+                    .iter()
+                    .filter_map(|sample| sample.fan_rpm)
+                    .flat_map(|rpm| rpm.into_iter())
+                    .fold(0i32, |a, value| a.max(value));
+                let rpm_max = ((rpm_max as f32 * 1.1).ceil() as i32).max(1000);
+                let y_fan = |rpm: i32| {
+                    bottom - (bottom - top) * rpm as f32 / rpm_max as f32
                 };
                 for i in 0..=4 {
                     let y = top + (bottom - top) * i as f32 / 4.0;
@@ -1591,6 +1616,14 @@ impl MyApp {
                         egui::FontId::proportional(10.0),
                         p.faint,
                     );
+                    let rpm = rpm_max * (4 - i) / 4;
+                    ui.painter().text(
+                        egui::pos2(fan_axis, y),
+                        egui::Align2::LEFT_CENTER,
+                        format!("{}", rpm),
+                        egui::FontId::proportional(10.0),
+                        p.faint,
+                    );
                 }
                 for i in 0..=4 {
                     let elapsed = duration * i as f32 / 4.0;
@@ -1606,6 +1639,19 @@ impl MyApp {
                         egui::FontId::proportional(10.0),
                         p.faint,
                     );
+                }
+                for fan in 0..3 {
+                    let colour = rgb32(bench::FAN_RGB[fan]);
+                    for pair in samples.windows(2) {
+                        if let (Some(a), Some(b)) = (pair[0].fan_rpm, pair[1].fan_rpm) {
+                            dashed(
+                                ui,
+                                egui::pos2(x_of(pair[0].elapsed), y_fan(a[fan])),
+                                egui::pos2(x_of(pair[1].elapsed), y_fan(b[fan])),
+                                colour,
+                            );
+                        }
+                    }
                 }
                 for pair in samples.windows(2) {
                     if let (Some(a), Some(b)) = (pair[0].gpu_busy, pair[1].gpu_busy) {
@@ -1680,6 +1726,25 @@ impl MyApp {
                                 })
                                 .collect(),
                         ));
+                        for fan in 0..3 {
+                            series.push((
+                                FAN_NAMES[fan].to_string(),
+                                "RPM".into(),
+                                samples
+                                    .iter()
+                                    .filter_map(|s| {
+                                        s.fan_rpm.map(|rpm| HP {
+                                            pos: egui::pos2(
+                                                x_of(s.elapsed),
+                                                y_fan(rpm[fan]),
+                                            ),
+                                            value: rpm[fan] as f32,
+                                            elapsed: s.elapsed,
+                                        })
+                                    })
+                                    .collect(),
+                            ));
+                        }
                         let mut best: Option<(f32, usize, usize)> = None;
                         for (series_index, (_, _, points)) in series.iter().enumerate() {
                             for (point_index, pair) in points.windows(2).enumerate() {
@@ -1705,7 +1770,7 @@ impl MyApp {
                         if let Some((_, series_index, point_index)) = best {
                             let (name, unit, points) = &series[series_index];
                             let point = &points[point_index];
-                            let value = if unit == "°C" {
+                            let value = if unit == "°C" || unit == "RPM" {
                                 format!("{:.0}", point.value)
                             } else {
                                 format!("{:.1}", point.value)
@@ -1741,8 +1806,9 @@ impl MyApp {
             )
         };
         let busy = samples
-            .last()
-            .and_then(|sample| sample.gpu_busy)
+            .iter()
+            .rev()
+            .find_map(|sample| sample.gpu_busy)
             .map(|value| format!("{:.0} %", value))
             .unwrap_or_else(|| "—".to_string());
         let elapsed = self

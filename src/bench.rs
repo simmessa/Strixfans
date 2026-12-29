@@ -179,6 +179,9 @@ pub struct GpuSample {
     pub elapsed: u64,
     pub gpu_temp: Option<i32>,
     pub gpu_busy: Option<f32>,
+    /// RPM for CPU fan 1, CPU fan 2 and System fan. `None` means the EC
+    /// fan readings were unavailable for this sample.
+    pub fan_rpm: Option<[i32; 3]>,
 }
 
 /// GPU heat-soak run: a compute-load worker plus a 1 Hz sensor sampler.
@@ -197,14 +200,15 @@ impl GpuBenchRun {
     /// the UI before a benchmark is installed.
     pub fn start(duration: Duration) -> Result<Self, String> {
         let load = crate::gpu_load::GpuLoad::start(duration)?;
-        Ok(Self::start_with_load(duration, None, load))
+        Ok(Self::start_with_load(duration, None, None, load))
     }
 
-    /// Start with explicit sensor and load sources. This keeps the state
-    /// machine testable without a physical GPU.
+    /// Start with explicit GPU sensor, EC sysfs and load sources. This keeps
+    /// the state machine testable without physical hardware.
     pub fn start_with_load(
         duration: Duration,
         hwmon: Option<std::path::PathBuf>,
+        root: Option<std::path::PathBuf>,
         load: crate::gpu_load::GpuLoad,
     ) -> Self {
         let samples: Arc<Mutex<Vec<GpuSample>>> = Arc::new(Mutex::new(Vec::new()));
@@ -215,6 +219,10 @@ impl GpuBenchRun {
         let sampler = std::thread::Builder::new()
             .name("gpu-bench-sampler".into())
             .spawn(move || {
+                let backend = match &root {
+                    Some(root) => Backend::with_root(root.clone()),
+                    None => Backend::new(),
+                };
                 while !sampler_stop.load(Ordering::Relaxed) {
                     if started.elapsed() > duration + Duration::from_secs(2) {
                         break;
@@ -229,6 +237,7 @@ impl GpuBenchRun {
                             crate::backend::read_gpu_busy(),
                         ),
                     };
+                    let fans = backend.read_fan_rpms().ok();
                     let elapsed = started.elapsed().as_secs();
                     if let Ok(mut values) = sampler_samples.lock() {
                         if values
@@ -240,6 +249,7 @@ impl GpuBenchRun {
                                 elapsed,
                                 gpu_temp: temp,
                                 gpu_busy: busy,
+                                fan_rpm: fans,
                             });
                         }
                     }
@@ -907,9 +917,18 @@ pub fn encode_gpu_png(
     let accent = [p.accent.r(), p.accent.g(), p.accent.b(), 255];
     let green = [p.green.r(), p.green.g(), p.green.b(), 255];
     let gpu = accent;
+    let fans = [
+        [FAN_RGB[0][0], FAN_RGB[0][1], FAN_RGB[0][2], 255],
+        [FAN_RGB[1][0], FAN_RGB[1][1], FAN_RGB[1][2], 255],
+        [FAN_RGB[2][0], FAN_RGB[2][1], FAN_RGB[2][2], 255],
+    ];
     let mut cv = Canvas::new(w, h, 2, bg);
     let left = 64i64;
-    let right = w as i64 - 140;
+    // Three labelled axes: temperature on the left, GPU % next to the
+    // plot, and fan RPM on the far-right axis.
+    let right = w as i64 - 260;
+    let busy_axis = right + 70;
+    let fan_axis = right + 150;
     let top = 64i64;
     let bottom = h as i64 - 48;
     let temps: Vec<i32> = samples.iter().filter_map(|s| s.gpu_temp).collect();
@@ -929,6 +948,13 @@ pub fn encode_gpu_png(
     let y_busy = |v: f32| {
         bottom - ((bottom - top) as f32 * (v.clamp(0.0, 100.0) / 100.0)) as i64
     };
+    let rpm_max = samples
+        .iter()
+        .filter_map(|sample| sample.fan_rpm)
+        .flat_map(|rpm| rpm.into_iter())
+        .fold(0i64, |a, value| a.max(value as i64));
+    let rpm_max = ((rpm_max as f32 * 1.1).ceil() as i64).max(1000);
+    let y_fan = |rpm: i32| bottom - (bottom - top) * rpm as i64 / rpm_max;
 
     cv.text(
         left,
@@ -940,10 +966,21 @@ pub fn encode_gpu_png(
         text,
         1,
     );
-    cv.text(left, 18, "GPU temp", accent, 2);
-    cv.text(left + 150, 18, "GPU busy", green, 2);
+    let legend: [(&str, [u8; 4]); 5] = [
+        ("GPU temp", accent),
+        ("GPU busy", green),
+        ("fan1", fans[0]),
+        ("fan2", fans[1]),
+        ("System fan", fans[2]),
+    ];
+    let mut lx = left;
+    for (label, colour) in legend {
+        cv.text(lx, 18, label, colour, 2);
+        lx += (label.len() as i64 + 2) * 12;
+    }
     cv.text(left, 40, "GPU °C", text, 1);
-    cv.text(right + 8, 40, "Busy %", text, 1);
+    cv.text(busy_axis, 40, "Busy %", text, 1);
+    cv.text(fan_axis, 40, "RPM", text, 1);
 
     for i in 0..=4 {
         let t = y_lo + (y_hi - y_lo) * i / 4;
@@ -954,9 +991,16 @@ pub fn encode_gpu_png(
         cv.text(left - 44, y - 7, &format!("{}°C", t), text, 2);
         let busy = 100.0 * (4 - i) as f32 / 4.0;
         cv.text(
-            right + 8,
+            busy_axis,
             top + (bottom - top) * i as i64 / 4 - 7,
             &format!("{:.0}%", busy),
+            text,
+            2,
+        );
+        cv.text(
+            fan_axis,
+            top + (bottom - top) * i as i64 / 4 - 7,
+            &format!("{}", rpm_max * (4 - i as i64) / 4),
             text,
             2,
         );
@@ -970,6 +1014,20 @@ pub fn encode_gpu_png(
         cv.text(x - 10, bottom + 12, &format!("{}s", s), text, 2);
     }
 
+    // Fan RPM curves use the far-right axis and dashed styling.
+    for fan in 0..3 {
+        for pair in samples.windows(2) {
+            if let (Some(a), Some(b)) = (pair[0].fan_rpm, pair[1].fan_rpm) {
+                cv.dashed_line(
+                    x_of(pair[0].elapsed),
+                    y_fan(a[fan]),
+                    x_of(pair[1].elapsed),
+                    y_fan(b[fan]),
+                    fans[fan],
+                );
+            }
+        }
+    }
     for pair in samples.windows(2) {
         if let (Some(a), Some(b)) = (pair[0].gpu_busy, pair[1].gpu_busy) {
             cv.line(
@@ -1045,7 +1103,16 @@ pub fn encode_gpu_html(
                 .gpu_busy
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "null".into());
-            format!("{{t:{},gpu:{},busy:{}}}", s.elapsed, temp, busy)
+            let fan = s
+                .fan_rpm
+                .map(|rpm| {
+                    rpm.iter()
+                        .map(|value| value.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_else(|| "null,null,null".into());
+            format!("{{t:{},gpu:{},busy:{},fan:[{}]}}", s.elapsed, temp, busy, fan)
         })
         .collect::<Vec<_>>()
         .join(",");
@@ -1067,41 +1134,49 @@ pub fn encode_gpu_html(
 const SAMPLES=__SAMPLES__;
 const DURATION=__DURATION__;
 const C={bg:'__BG__',panel:'__PANEL__',grid:'__GRID__',text:'__TEXT__',faint:'__FAINT__',
- accent:'__ACCENT__',green:'__GREEN__',gpu:'__GPU__'};
-const W=960,H=540,left=64,right=820,topY=64,bottomY=492;
+ accent:'__ACCENT__',green:'__GREEN__',gpu:'__GPU__',fans:__FANS__};
+const W=960,H=540,left=64,right=700,busyAxis=770,fanAxis=850,topY=64,bottomY=492;
 const svg=document.getElementById('graph'),tip=document.getElementById('tip');
 const NS='http://www.w3.org/2000/svg';
 function el(name,attrs,content){const e=document.createElementNS(NS,name);
  for(const k in attrs)e.setAttribute(k,attrs[k]);if(content!=null)e.textContent=content;svg.appendChild(e);return e;}
-function line(x1,y1,x2,y2,color,width){el('line',{x1,y1,x2,y2,stroke:color,'stroke-width':width});}
+function line(x1,y1,x2,y2,color,width,dash){const a={x1,y1,x2,y2,stroke:color,'stroke-width':width};
+ if(dash)a['stroke-dasharray']=dash;el('line',a);}
 function label(x,y,s,color,size,anchor){el('text',{x,y,fill:color,'font-size':size,
  'font-family':'Arial,sans-serif','text-anchor':anchor||'start'},s);}
 const temps=SAMPLES.map(s=>s.gpu).filter(v=>v!=null);
 const tMin=temps.length?Math.min(...temps):40,tMax=temps.length?Math.max(...temps):100;
 const yLo=Math.max(0,tMin-5),yHi=Math.max(tMax+5,yLo+10);
+let rpmMax=1000;for(const s of SAMPLES)if(s.fan)for(const r of s.fan)if(r!=null)rpmMax=Math.max(rpmMax,r*1.1);
+rpmMax=Math.ceil(rpmMax);
 const xOf=t=>left+(right-left)*Math.min(t/DURATION,1);
 const yTemp=t=>bottomY-(bottomY-topY)*(t-yLo)/(yHi-yLo);
 const yBusy=v=>bottomY-(bottomY-topY)*Math.max(0,Math.min(v,100))/100;
+const yFan=r=>bottomY-(bottomY-topY)*r/rpmMax;
 for(let i=0;i<=4;i++){
  const y=topY+(bottomY-topY)*i/4;line(left,y,right,y,C.grid,1);
  label(left-8,y+4,(yHi-(yHi-yLo)*i/4).toFixed(0)+'°C',C.faint,12,'end');
- label(right+8,y+4,Math.round(100*(4-i)/4)+'%',C.faint,12,'start');
+ label(busyAxis,y+4,Math.round(100*(4-i)/4)+'%',C.faint,12,'start');
+ label(fanAxis,y+4,Math.round(rpmMax*(4-i)/4),C.faint,12,'start');
 }
 for(let i=0;i<=4;i++){const t=DURATION*i/4,x=xOf(t);line(x,topY,x,bottomY,C.grid,1);
  label(x,bottomY+18,t.toFixed(0)+'s',C.faint,12,'middle');}
-label(left,40,'GPU °C',C.faint,11);label(right+8,40,'Busy %',C.faint,11);
+label(left,40,'GPU °C',C.faint,11);label(busyAxis,40,'Busy %',C.faint,11);label(fanAxis,40,'RPM',C.faint,11);
 const series=[
  {short:'GPU',name:'GPU temperature',unit:'°C',color:C.gpu,get:s=>s.gpu,y:yTemp},
- {short:'Busy',name:'GPU utilization',unit:'%',color:C.green,get:s=>s.busy,y:yBusy}
+ {short:'Busy',name:'GPU utilization',unit:'%',color:C.green,get:s=>s.busy,y:yBusy},
+ {short:'fan1',name:'CPU fan 1',unit:'RPM',color:C.fans[0],dash:'6 4',get:s=>s.fan&&s.fan[0]!=null?s.fan[0]:null,y:yFan},
+ {short:'fan2',name:'CPU fan 2',unit:'RPM',color:C.fans[1],dash:'6 4',get:s=>s.fan&&s.fan[1]!=null?s.fan[1]:null,y:yFan},
+ {short:'System fan',name:'System fan',unit:'RPM',color:C.fans[2],dash:'6 4',get:s=>s.fan&&s.fan[2]!=null?s.fan[2]:null,y:yFan}
 ];
 const segments=[];let lx=left;
 for(const s of series){
- line(lx,24,lx+18,24,s.color,2);label(lx+24,28,s.short,s.color,13);lx+=s.short.length*8+52;
+ line(lx,24,lx+18,24,s.color,2,s.dash);label(lx+24,28,s.short,s.color,13);lx+=s.short.length*8+52;
  for(let i=0;i<SAMPLES.length-1;i++){
   const a=s.get(SAMPLES[i]),b=s.get(SAMPLES[i+1]);if(a==null||b==null)continue;
   const seg={x1:xOf(SAMPLES[i].t),y1:s.y(a),x2:xOf(SAMPLES[i+1].t),y2:s.y(b),
    t1:SAMPLES[i].t,v1:a,t2:SAMPLES[i+1].t,v2:b,name:s.name,unit:s.unit};
-  segments.push(seg);line(seg.x1,seg.y1,seg.x2,seg.y2,s.color,2);
+  segments.push(seg);line(seg.x1,seg.y1,seg.x2,seg.y2,s.color,2,s.dash);
  }
 }
 function dist(x,y,s){const dx=s.x2-s.x1,dy=s.y2-s.y1;const l2=dx*dx+dy*dy;
@@ -1129,7 +1204,8 @@ svg.addEventListener('mouseleave',()=>tip.style.display='none');
         .replace("__FAINT__", &hex_color(p.faint))
         .replace("__ACCENT__", &hex_color(p.accent))
         .replace("__GREEN__", &hex_color(p.green))
-        .replace("__GPU__", &hex_color(p.accent)))
+        .replace("__GPU__", &hex_color(p.accent))
+        .replace("__FANS__", &format!("[{}]", FAN_RGB.iter().map(|c| format!("'{}'", hex_rgb(*c))).collect::<Vec<_>>().join(","))))
 }
 
 pub fn save_gpu_html_to(
@@ -1270,9 +1346,10 @@ mod tests {
     #[test]
     fn gpu_run_records_samples_and_stops() {
         let hwmon = fake_hwmon("run");
+        let root = fake_tree("gpu-run");
         let duration = Duration::from_millis(1500);
         let load = crate::gpu_load::GpuLoad::fake(duration);
-        let mut run = GpuBenchRun::start_with_load(duration, Some(hwmon), load);
+        let mut run = GpuBenchRun::start_with_load(duration, Some(hwmon), Some(root), load);
         std::thread::sleep(Duration::from_millis(400));
         assert!(!run.finished());
         std::thread::sleep(Duration::from_millis(1400));
@@ -1282,6 +1359,7 @@ mod tests {
         assert!(!samples.is_empty(), "expected GPU samples");
         assert!(samples.iter().all(|sample| sample.gpu_temp == Some(79)));
         assert!(samples.iter().all(|sample| sample.gpu_busy == Some(87.5)));
+        assert!(samples.iter().all(|sample| sample.fan_rpm == Some([2100, 2200, 2300])));
     }
 
     #[test]
@@ -1291,16 +1369,22 @@ mod tests {
                 elapsed: 0,
                 gpu_temp: Some(70),
                 gpu_busy: Some(90.0),
+                fan_rpm: Some([2000, 2100, 1500]),
             },
             GpuSample {
                 elapsed: 1,
                 gpu_temp: Some(72),
                 gpu_busy: Some(95.5),
+                fan_rpm: Some([2100, 2200, 1600]),
             },
         ];
         let p = crate::theme::palette(false);
         let html = encode_gpu_html(&samples, 60, &p).unwrap();
         assert!(html.contains("GPU utilization"));
+        assert!(html.contains("CPU fan 1"));
+        assert!(html.contains("System fan"));
+        assert!(html.contains("RPM"));
+        assert!(html.contains("fan:["));
         assert!(html.contains("mousemove"));
         assert!(html.contains("tip.style.top="));
         assert!(html.contains("const SAMPLES="));
@@ -1317,6 +1401,7 @@ mod tests {
                 elapsed: i,
                 gpu_temp: Some(70 + (i as i32) / 10),
                 gpu_busy: Some(90.0 + (i % 5) as f32),
+                fan_rpm: Some([2000 + i as i32 * 10, 2100, 1500]),
             })
             .collect();
         let p = crate::theme::palette(false);

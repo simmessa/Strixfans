@@ -98,9 +98,11 @@ The load only reads sysfs, so no elevation is involved.
 
 Select **GPU** in the Benchmark view for a second heat-soak mode. A deterministic
 WGSL compute kernel runs through `wgpu` for 30/60/120 s while the app records
-GPU temperature and, when available, `amdgpu` `gpu_busy_percent` utilization at
-1 Hz. The live graph and both exports show GPU temperature and utilization with
-hover values, stats, and the same versioned PNG/HTML export behavior. GPU export
+GPU temperature, all three fan RPMs and, when available, `amdgpu`
+`gpu_busy_percent` utilization at 1 Hz. The busy sensor is read from either the
+hwmon directory or its AMD PCI device. The live graph and both exports show
+GPU temperature/utilization and dashed CPU fan 1, CPU fan 2 and System fan RPM
+curves with hover values, stats, and the same versioned PNG/HTML export behavior. GPU export
 filenames use the `strix-fans-gpu-benchmark-` prefix.
 
 GPU benchmarking requires a working GPU compute adapter and an `amdgpu`

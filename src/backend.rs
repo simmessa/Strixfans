@@ -120,10 +120,28 @@ pub fn read_gpu_temp() -> Option<i32> {
 }
 
 /// Read amdgpu's busy percentage from an explicit hwmon directory.
+///
+/// Most kernels expose this file on the PCI device itself, one or two
+/// directories above the hwmon entry, rather than inside `hwmon*`.
 pub fn read_gpu_busy_from(base: &std::path::Path) -> Option<f32> {
     let dir = gpu_hwmon_dir(base)?;
-    let raw = fs::read_to_string(dir.join("gpu_busy_percent")).ok()?;
-    Some(raw.trim().parse::<f32>().ok()?.clamp(0.0, 100.0))
+    let mut candidates = vec![dir.join("gpu_busy_percent")];
+    if let Ok(canonical) = fs::canonicalize(&dir) {
+        candidates.extend(
+            canonical
+                .ancestors()
+                .take(6)
+                .map(|ancestor| ancestor.join("gpu_busy_percent")),
+        );
+    }
+    for path in candidates {
+        if let Ok(raw) = fs::read_to_string(path) {
+            if let Ok(value) = raw.trim().parse::<f32>() {
+                return Some(value.clamp(0.0, 100.0));
+            }
+        }
+    }
+    None
 }
 
 pub fn read_gpu_busy() -> Option<f32> {
@@ -362,6 +380,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(temp, Some(79));
         assert_eq!(busy, Some(87.5));
+    }
+
+    #[test]
+    fn gpu_busy_reads_pci_device_sensor() {
+        let dir = std::env::temp_dir().join(format!("sf-hwmon-pci-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hwmon = dir.join("pci/hwmon/hwmon3");
+        std::fs::create_dir_all(&hwmon).unwrap();
+        std::fs::write(hwmon.join("name"), "amdgpu\n").unwrap();
+        std::os::unix::fs::symlink(&hwmon, dir.join("hwmon3")).unwrap();
+        std::fs::write(dir.join("pci/gpu_busy_percent"), "98\n").unwrap();
+        assert_eq!(read_gpu_busy_from(&dir), Some(98.0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn fake_tree_named(tag: &str) -> PathBuf {
