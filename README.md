@@ -122,18 +122,22 @@ binary and the AppImage, then commits and tags. The icon is regenerated
 with `python3 dev/make-icon.py` (stylized fan with a halo, transparent
 background).
 
-To publish every versioned AppImage in `dist/` to its corresponding GitHub
-release, create the release when necessary, or replace an existing asset:
+To publish AppImages whose GitHub releases do not already exist, create the
+missing releases:
 
     ./dev/publish-appimages.sh
-    ./dev/publish-appimages.sh --dry-run  # list the planned uploads only
+    ./dev/publish-appimages.sh --force-push  # also update existing releases
+    ./dev/publish-appimages.sh --dry-run     # list candidates without publishing
 
-The publisher uses the GitHub CLI (`gh`, authenticated with `gh auth login`)
-and the repository's `origin` remote. It expects a local `v<version>` tag for
-each AppImage and validates all files and tags before publishing anything.
-Release notes are generated from `feat:` commits since the previous tag, with
-`fix:` commits listed in a separate section; existing releases have their
-notes updated before the AppImage is uploaded.
+By default, an existing GitHub release is skipped so its notes and assets are
+not overwritten. `--force-push` updates the notes and replaces the AppImage
+asset on existing releases. The publisher uses the GitHub CLI (`gh`,
+authenticated with `gh auth login`) and the repository's `origin` remote. It
+expects a local `v<version>` tag for each AppImage and validates all files and
+tags before publishing anything. Release notes are generated from `feat:`
+commits since the previous tag, with `fix:` commits listed in a separate
+section. `--dry-run` does not contact GitHub, so it lists candidate files and
+notes without performing remote existence checks.
 
 ## System tray
 

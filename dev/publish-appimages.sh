@@ -1,21 +1,29 @@
 #!/bin/sh
-# Publish every versioned AppImage in dist/ to its GitHub release.
-# Usage: ./dev/publish-appimages.sh [--dry-run]
+# Publish missing versioned AppImages in dist/ to their GitHub releases.
+# Usage: ./dev/publish-appimages.sh [--dry-run] [--force-push]
 #
-# Requires the GitHub CLI (gh) and an authenticated session unless --dry-run
-# is used. The repository's origin remote selects the GitHub repository.
+# Existing releases are skipped unless --force-push is given. Requires the
+# GitHub CLI (gh) and an authenticated session unless --dry-run is used;
+# --dry-run does not contact GitHub. The origin remote selects the repository.
 set -eu
 cd "$(dirname "$0")/.."
 
 dry_run=0
-if [ "${1:-}" = "--dry-run" ]; then
-    dry_run=1
+force_push=0
+usage() {
+    echo "usage: $0 [--dry-run] [--force-push]" >&2
+}
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --dry-run) dry_run=1 ;;
+        --force-push) force_push=1 ;;
+        *)
+            usage
+            exit 2
+            ;;
+    esac
     shift
-fi
-if [ "$#" -ne 0 ]; then
-    echo "usage: $0 [--dry-run]" >&2
-    exit 2
-fi
+done
 
 if [ "$dry_run" -eq 0 ]; then
     if ! command -v gh >/dev/null 2>&1; then
@@ -98,6 +106,16 @@ for file in dist/*.AppImage; do
     version=$(printf '%s\n' "$name" |
         sed -n 's/^Strix-Fans-v\([0-9][0-9.]*\)-x86_64\.AppImage$/\1/p')
     tag="v$version"
+    release_exists=0
+    if [ "$dry_run" -eq 0 ] && gh release view "$tag" >/dev/null 2>&1; then
+        release_exists=1
+    fi
+
+    if [ "$release_exists" -eq 1 ] && [ "$force_push" -eq 0 ]; then
+        echo ">> skipping $tag (release already exists; use --force-push to update)"
+        continue
+    fi
+
     notes_path="$notes_dir/$tag.md"
     write_release_notes "$tag" "$notes_path"
 
@@ -108,7 +126,7 @@ for file in dist/*.AppImage; do
         continue
     fi
 
-    if gh release view "$tag" >/dev/null 2>&1; then
+    if [ "$release_exists" -eq 1 ]; then
         echo ">> updating release notes for $tag"
         gh release edit "$tag" --notes-file "$notes_path"
         echo ">> uploading $file to existing release $tag"
