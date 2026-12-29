@@ -1,5 +1,15 @@
 # Strix Fans
 
+## Required prerequisite: EC driver
+
+**The `ec_su_axb35` driver must be installed and loaded before using Strix
+Fans. This is required, not optional.**
+
+Install the driver from **https://github.com/cmetz/ec-su_axb35-linux** before
+launching the app. Without this driver, Strix Fans cannot access the EC sysfs
+interface: fan control, power modes, temperature monitoring, and benchmarking
+will not work. The driver is not bundled with Strix Fans.
+
 <img src="assets/Screenshot_20261229_092717.png" alt="Strix Fans fan curve controls" width="50%">
 
 Fan, curve and power-mode control for the **ec_su_axb35** embedded controller
