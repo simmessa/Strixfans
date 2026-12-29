@@ -291,6 +291,34 @@ impl MyApp {
         self.curves_loaded[f] = true;
     }
 
+    /// Default benchmark filename stem: power mode plus local date/time in
+    /// yyyy-mm-dd_hh:mm format (colons are valid in Linux filenames).
+    fn benchmark_file_stem(&self) -> String {
+        let power = self
+            .snap
+            .as_ref()
+            .map(|s| s.power.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".into());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as libc::time_t)
+            .unwrap_or(0);
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::localtime_r(&now, &mut tm);
+        }
+        format!(
+            "strix-fans-benchmark-{}-{:04}-{:02}-{:02}_{:02}:{:02}",
+            power,
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min
+        )
+    }
+
     fn profile_path(&self) -> PathBuf {
         autostart::home()
             .join(".config/strix-fans")
@@ -863,13 +891,7 @@ impl MyApp {
                         btn = btn.sense(Sense::hover());
                     }
                     if ui.add(btn).clicked() && !samples.is_empty() {
-                        let name = format!(
-                            "strix-fans-benchmark-{}.png",
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0)
-                        );
+                        let name = format!("{}.png", self.benchmark_file_stem());
                         match rfd::FileDialog::new()
                             .set_file_name(name)
                             .add_filter("PNG image", &["png"])
@@ -900,13 +922,7 @@ impl MyApp {
                         html_btn = html_btn.sense(Sense::hover());
                     }
                     if ui.add(html_btn).clicked() && !samples.is_empty() {
-                        let name = format!(
-                            "strix-fans-benchmark-{}.html",
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0)
-                        );
+                        let name = format!("{}.html", self.benchmark_file_stem());
                         match rfd::FileDialog::new()
                             .set_file_name(name)
                             .add_filter("HTML", &["html"])

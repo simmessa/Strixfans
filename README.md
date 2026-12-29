@@ -72,8 +72,9 @@ temperature on the left °C axis, the three fan RPM lines (CPU fan 1, CPU
 fan 2, System fan) dashed on the right axis and load on the far-right axis
 — plus Current/Max/Average/Load/Elapsed stats. **Save image** opens a file dialog and writes the graph as
 a 1920×1080 PNG (built-in dependency-free encoder, rendered at 2× to match
-the live layout) with the default name
-`strix-fans-benchmark-<timestamp>.png`. Hovering near a line in the live
+the live layout). Default filenames include the power mode and local date:
+`strix-fans-benchmark-<power>-yyyy-mm-dd_hh:mm.png` (and `.html` for the
+interactive export). Hovering near a line in the live
 view shows the actual sampled value. **Save HTML** writes a self-contained
 SVG/JavaScript version with the same hover tooltip. The live view and both
 exports carry a “Benchmark made with Strix Fans version vX.Y.Z” heading.
