@@ -84,5 +84,13 @@ APPIMAGE_EXTRACT_AND_RUN=1 \
 "$CACHE/appimagetool" "$APPDIR" "$TMP"
 mv -f "$TMP" "$DIST/$OUT"
 
+# Keep only the five newest versioned AppImages in dist. The file just
+# built is always preserved, even if its mtime is not the newest.
+ls -1t "$DIST"/Strix-Fans-v*-x86_64.AppImage 2>/dev/null |
+    tail -n +6 |
+    while IFS= read -r old; do
+        [ "$old" = "$DIST/$OUT" ] || rm -f "$old"
+    done
+
 echo ">> done: $DIST/$OUT"
 ls -lh "$DIST/$OUT"
