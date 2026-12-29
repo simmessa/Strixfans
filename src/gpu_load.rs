@@ -1,8 +1,8 @@
 //! Deterministic GPU compute load for the GPU heat-soak benchmark.
 //!
-//! The workload is a small WGSL storage-buffer kernel. It runs on a dedicated
-//! worker thread and is synchronized after each dispatch so submissions cannot
-//! accumulate without bound.
+//! The workload is a WGSL storage-buffer kernel. It runs on a dedicated
+//! worker thread with a bounded queue of submissions, keeping the GPU busy
+//! without allowing unbounded command-buffer accumulation.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -16,8 +16,14 @@ use wgpu::{
     ShaderSource, ShaderStages,
 };
 
-const WORKERS: u32 = 1024;
+// Enough invocations to keep the compute units occupied between CPU-side
+// submissions. The buffer is only 256 KiB.
+const WORKERS: u32 = 65_536;
 const WORKGROUP_SIZE: u32 = 64;
+// Never wait after every dispatch: that creates GPU idle gaps. Keep a small,
+// bounded queue of command buffers so the GPU has work while the CPU prepares
+// the next one.
+const MAX_IN_FLIGHT: usize = 8;
 const SHADER: &str = r#"
 @group(0) @binding(0) var<storage, read_write> data: array<u32>;
 
@@ -204,6 +210,7 @@ fn run_gpu(resources: Resources, stop: Arc<AtomicBool>, until: Instant) {
         bind_group,
         ..
     } = resources;
+    let mut pending = std::collections::VecDeque::new();
     while !stop.load(Ordering::Relaxed) && Instant::now() < until {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Strix Fans GPU benchmark dispatch"),
@@ -214,9 +221,27 @@ fn run_gpu(resources: Resources, stop: Arc<AtomicBool>, until: Instant) {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(WORKERS / WORKGROUP_SIZE, 1, 1);
         }
-        queue.submit(Some(encoder.finish()));
-        if device.poll(wgpu::PollType::Wait).is_err() {
-            crate::log_error("GPU benchmark dispatch failed");
+        let submission = queue.submit(Some(encoder.finish()));
+        pending.push_back(submission);
+        if pending.len() >= MAX_IN_FLIGHT {
+            let oldest = pending.pop_front().expect("pending GPU submission");
+            if device
+                .poll(wgpu::PollType::WaitForSubmissionIndex(oldest))
+                .is_err()
+            {
+                crate::log_error("GPU benchmark dispatch failed");
+                break;
+            }
+        }
+    }
+    // Dropping a device with unfinished submissions can stall or lose work.
+    // Drain the bounded queue before returning the worker thread.
+    for submission in pending {
+        if device
+            .poll(wgpu::PollType::WaitForSubmissionIndex(submission))
+            .is_err()
+        {
+            crate::log_error("GPU benchmark dispatch failed while stopping");
             break;
         }
     }
