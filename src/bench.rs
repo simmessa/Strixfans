@@ -11,6 +11,7 @@ use crate::backend::Backend;
 use crate::theme::Palette;
 
 pub const DURATIONS: [u64; 3] = [30, 60, 120];
+pub const REPOSITORY_URL: &str = "https://github.com/simmessa/Strixfans/tree/master";
 
 /// One 1 Hz benchmark sample. Temperatures are °C, fan_rpm is RPM and
 /// load is the 1-minute system load average.
@@ -808,6 +809,7 @@ pub fn encode_html(
       box-shadow:0 2px 8px rgba(0,0,0,.18);white-space:nowrap}
 </style></head><body>
 <h1>Benchmark made with Strix Fans version v__VERSION__</h1>
+<p style="margin:0 0 12px"><a href="__REPO_URL__" target="_blank" rel="noopener noreferrer" style="color:__ACCENT__">GitHub repository</a></p>
 <div id="wrap"><svg id="graph" viewBox="0 0 960 540"></svg><div id="tip"></div></div>
 <script>
 const SAMPLES=__SAMPLES__;
@@ -886,6 +888,7 @@ svg.addEventListener('mouseleave',()=>tip.style.display='none');
         .replace("__FAINT__", &hex_color(p.faint))
         .replace("__ACCENT__", &hex_color(p.accent))
         .replace("__GREEN__", &hex_color(p.green))
+        .replace("__REPO_URL__", REPOSITORY_URL)
         .replace("__GPU__", &hex_rgb(GPU_RGB))
         .replace("__FANS__", &format!("[{}]", FAN_RGB.iter().map(|c| format!("'{}'", hex_rgb(*c))).collect::<Vec<_>>().join(","))))
 }
@@ -1129,6 +1132,7 @@ pub fn encode_gpu_html(
       box-shadow:0 2px 8px rgba(0,0,0,.18);white-space:nowrap}
 </style></head><body>
 <h1>GPU benchmark made with Strix Fans version v__VERSION__</h1>
+<p style="margin:0 0 12px"><a href="__REPO_URL__" target="_blank" rel="noopener noreferrer" style="color:__ACCENT__">GitHub repository</a></p>
 <div id="wrap"><svg id="graph" viewBox="0 0 960 540"></svg><div id="tip"></div></div>
 <script>
 const SAMPLES=__SAMPLES__;
@@ -1204,6 +1208,7 @@ svg.addEventListener('mouseleave',()=>tip.style.display='none');
         .replace("__FAINT__", &hex_color(p.faint))
         .replace("__ACCENT__", &hex_color(p.accent))
         .replace("__GREEN__", &hex_color(p.green))
+        .replace("__REPO_URL__", REPOSITORY_URL)
         .replace("__GPU__", &hex_color(p.accent))
         .replace("__FANS__", &format!("[{}]", FAN_RGB.iter().map(|c| format!("'{}'", hex_rgb(*c))).collect::<Vec<_>>().join(","))))
 }
@@ -1310,6 +1315,8 @@ mod tests {
         assert!(html.contains("Load"));
         assert!(html.contains("const SAMPLES="));
         assert!(html.contains("Benchmark made with Strix Fans version v"));
+        assert!(html.contains(REPOSITORY_URL));
+        assert!(html.contains("target=\"_blank\""));
         assert!(html.contains("r.top"));
         assert!(html.contains("tip.style.top="));
         assert!(!html.contains("r.topY"));
@@ -1389,6 +1396,8 @@ mod tests {
         assert!(html.contains("tip.style.top="));
         assert!(html.contains("const SAMPLES="));
         assert!(html.contains("GPU benchmark made with Strix Fans version v"));
+        assert!(html.contains(REPOSITORY_URL));
+        assert!(html.contains("target=\"_blank\""));
         if std::env::var_os("STRIXFANS_KEEP_HTML").is_some() {
             std::fs::write("/tmp/sf-gpu-bench-hover.html", &html).unwrap();
         }
